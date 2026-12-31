@@ -553,6 +553,56 @@ class TestK3CurveMargin(unittest.TestCase):
       out = guard.update_from_model(mode, reason != 'inactive', cs_mod, model, 0.008)
       self.assertEqual(out, 0.008, reason)
       self.assertEqual(guard.trim, 0.0, reason)
+      self.assertEqual(guard.edge_trim, 0.0, reason)
+
+  def test_unlined_curb_road_edge_repulsion_on_sharp_turn_and_exit(self):
+    # Reproduce real fJg52 right-curb scenario: no painted lines (laneLineProbs=0.02),
+    # physical concrete curb on right (roadEdges[1].y=0.73m, roadEdgeStds[1]=0.15 -> conf=0.85) at 17.5 km/h
+    guard_r = K3CurveMargin()
+    guard_l = K3CurveMargin()
+    cs = structs.CarState(vEgo=17.5 / 3.6)
+
+    def make_curb_model(ly, ry, std_l, std_r):
+      m = log.ModelDataV2.new_message()
+      m.init('laneLines', 4)
+      m.laneLines[1].y = [ly] * 8
+      m.laneLines[2].y = [ry] * 8
+      m.laneLines[1].x = [0., 0.2, 0.8, 1.7, 3.0, 4.7, 6.8, 9.2]
+      m.laneLines[2].x = [0., 0.2, 0.8, 1.7, 3.0, 4.7, 6.8, 9.2]
+      m.laneLineProbs = [0.0, 0.02, 0.02, 0.0]
+      m.init('roadEdges', 2)
+      m.roadEdges[0].x = [0., 0.2, 0.8, 1.7, 3.0, 4.7, 6.8, 9.2]
+      m.roadEdges[1].x = [0., 0.2, 0.8, 1.7, 3.0, 4.7, 6.8, 9.2]
+      m.roadEdges[0].y = [ly] * 8
+      m.roadEdges[1].y = [ry] * 8
+      m.roadEdgeStds = [std_l, std_r]
+      m.position.x = [0., 0.2, 0.8, 1.7, 3.0, 4.7, 6.8, 9.2]
+      m.position.y = [0.0] * 8
+      return m
+
+    m_right = make_curb_model(-2.34, 0.73, 0.80, 0.15)
+    m_left = make_curb_model(-0.73, 2.34, 0.15, 0.80)
+    guard_norm = K3CurveMargin()
+    for _ in range(35):
+      c_norm_turn = guard_norm.update_from_model(CurveMarginMode.NORMAL, True, cs, m_right, 0.055)
+      c_right_turn = guard_r.update_from_model(CurveMarginMode.STRONG, True, cs, m_right, 0.055)
+      c_left_turn = guard_l.update_from_model(CurveMarginMode.STRONG, True, cs, m_left, -0.055)
+
+    # Symmetric & pushes away from the close curb in both NORMAL and STRONG on sharp turns AND corner exits
+    self.assertAlmostEqual(c_right_turn, -c_left_turn, places=12)
+    self.assertLess(c_norm_turn, 0.030)
+    self.assertLess(c_right_turn, c_norm_turn)
+    c_norm_exit = guard_norm.update_from_model(CurveMarginMode.NORMAL, True, cs, m_right, 0.0018)
+    c_exit = guard_r.update_from_model(CurveMarginMode.STRONG, True, cs, m_right, 0.0018)
+    self.assertLess(c_norm_exit, -0.015)
+    self.assertLess(c_exit, c_norm_exit)  # actively steers left away from 0.60-0.73m right curb on exit!
+
+    # Symmetric narrow alley (1.10m on BOTH sides) cancels out to zero net pull
+    alley = K3CurveMargin()
+    m_alley = make_curb_model(-1.10, 1.10, 0.15, 0.15)
+    for _ in range(30):
+      c_alley = alley.update_from_model(CurveMarginMode.STRONG, True, cs, m_alley, 0.0)
+    self.assertAlmostEqual(c_alley, 0.0, places=12)
 
 
 class TestK3LiveDiagAndUpload(unittest.TestCase):

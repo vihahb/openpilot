@@ -153,9 +153,10 @@ class Controls:
                                                      curvature_limited, lat_delay)
     if self.k3_curve_diag is not None:
       trim = self.k3_curve_margin.trim if self.k3_curve_margin is not None else 0.0
+      edge_trim = self.k3_curve_margin.edge_trim if self.k3_curve_margin is not None else 0.0
       self.k3_curve_diag.record(self.k3_curve_mode, CC.latActive, CS, model_v2,
                                 raw_desired_curvature, new_desired_curvature, self.curvature,
-                                trim, float(steer), self.steer_limited_by_safety)
+                                trim, float(steer), self.steer_limited_by_safety, edge_trim)
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:
       actuators.curvature = float(lateral_output)

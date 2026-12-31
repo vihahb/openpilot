@@ -188,18 +188,26 @@ class K3CurveDiagTracker:
 
   def record(self, mode: CurveMarginMode, lat_active: bool, CS, model_v2,
              raw_curv: float, adj_curv: float, act_curv: float, trim: float,
-             torque: float, steer_limited: bool) -> None:
+             torque: float, steer_limited: bool, edge_trim: float = 0.0) -> None:
     self._frame += 1
     mode_changed = mode != self._last_mode
     self._last_mode = mode
 
-    curving = lat_active and (abs(raw_curv) >= 0.0015 or trim > 1e-4)
+    curving = lat_active and (abs(raw_curv) >= 0.0015 or trim > 1e-4 or abs(edge_trim) > 1e-4)
     due = (self._frame - self._last_emit_frame) >= self.SAMPLE_FRAMES
     if not mode_changed and not (curving and due):
       return
 
     left_y = right_y = lane_w = inside_gap = inside_shift = prob = 0.0
+    re_ly = re_ry = re_lconf = re_rconf = 0.0
     try:
+      if len(model_v2.roadEdges) >= 2 and len(model_v2.roadEdgeStds) >= 2:
+        if len(model_v2.roadEdges[0].y):
+          re_ly = float(model_v2.roadEdges[0].y[0])
+        if len(model_v2.roadEdges[1].y):
+          re_ry = float(model_v2.roadEdges[1].y[0])
+        re_lconf = max(0.0, min(1.0, 1.0 - float(model_v2.roadEdgeStds[0])))
+        re_rconf = max(0.0, min(1.0, 1.0 - float(model_v2.roadEdgeStds[1])))
       if len(model_v2.laneLines) >= 3 and len(model_v2.laneLineProbs) >= 3:
         ly = float(model_v2.laneLines[1].y[0]) if len(model_v2.laneLines[1].y) else 0.0
         ry = float(model_v2.laneLines[2].y[0]) if len(model_v2.laneLines[2].y) else 0.0
@@ -227,8 +235,13 @@ class K3CurveDiagTracker:
       adj_curv=round(float(adj_curv), 6),
       act_curv=round(float(act_curv), 6),
       trim=round(float(trim), 4),
+      edge_trim=round(float(edge_trim), 4),
       left_y=round(left_y, 3),
       right_y=round(right_y, 3),
+      re_ly=round(re_ly, 3),
+      re_ry=round(re_ry, 3),
+      re_lconf=round(re_lconf, 2),
+      re_rconf=round(re_rconf, 2),
       lane_w=round(lane_w, 3),
       inside_gap_m=round(inside_gap, 3),
       inside_shift_m=round(inside_shift, 3),
