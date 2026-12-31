@@ -7,7 +7,7 @@ from opendbc.car.interfaces import MAX_CTRL_SPEED
 from opendbc.car.toyota.values import ToyotaFlags
 
 from openpilot.selfdrive.car.k3_lfa import LfaAction
-from openpilot.selfdrive.selfdrived.events import Events
+from openpilot.selfdrive.selfdrived.events import ET, Events
 
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
@@ -156,6 +156,17 @@ class CarEvents:
     if CS.lowSpeedAlert:
       events.add(EventName.belowSteerSpeed)
     if CS.buttonEnable or lfa == LfaAction.ENGAGE:
+      events.add(EventName.buttonEnable)
+    elif lfa == LfaAction.REFUSE:
+      if not events.contains(ET.NO_ENTRY):
+        if CS.brakePressed:
+          events.add(EventName.pedalPressed)
+        elif CS.brakeHoldActive:
+          events.add(EventName.brakeHold)
+        elif CS.standstill or CS.vEgo <= 0.3:
+          events.add(EventName.belowEngageSpeed)
+        else:
+          events.add(EventName.carNotReady)
       events.add(EventName.buttonEnable)
     if lfa == LfaAction.CANCEL:
       events.add(EventName.buttonCancel)

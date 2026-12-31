@@ -16,7 +16,7 @@ Nhánh nhận dạng K3 Việt Nam qua firmware chính xác của EPS, camera, r
 
 | Tình huống | Hành vi trong mã điều khiển MADS |
 |---|---|
-| Xe chạy ở D (`vEgo > 0.3 m/s`, không dừng, không đạp phanh), nhấn ngắn rồi nhả phím LFA (`0x391` bit 4) | Bật giữ làn MADS độc lập với SCC. Người lái tự điều khiển ga/phanh (HUD hiển thị `MADS / Manual speed`). |
+| Xe chạy ở D (`vEgo > 0.3 m/s`, không dừng, không đạp phanh), nhấn phím LFA (`0x391` bit 4) | Bật ngay tại sườn nhấn phím LFA độc lập với SCC. Người lái tự điều khiển ga/phanh (HUD hiển thị `MADS / Manual speed`, vạch đường và vô lăng chuyển xanh). |
 | Đang chạy MADS, người lái bấm `SET` / `RES` bật SCC gốc | Chuyển liền mạch sang kết hợp **MADS + SCC** (HUD hiển thị tốc độ đặt `MAX`). |
 | Đang tắt MADS, người lái bấm `SET` / `RES` bật SCC gốc hợp lệ | Bật đồng thời cả **SCC + MADS** giữ làn. |
 | Đang chạy **MADS + SCC**, người lái bấm nút `CANCEL` của Cruise | Hủy SCC (trả quyền kiểm soát tốc độ cho người lái), **MADS vẫn giữ làn liền mạch**. |

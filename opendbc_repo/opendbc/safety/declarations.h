@@ -332,10 +332,9 @@ typedef struct {
   bool hyundai_lfa_paused;
   bool hyundai_scc_allowed;
   bool hyundai_mads_remain_active;
-  uint8_t hyundai_lfa_idle;
-  uint8_t hyundai_lfa_down;
+  bool hyundai_lfa_seen_idle;
+  bool hyundai_lfa_pressed_prev;
   uint32_t hyundai_lfa_last_ts;
-  uint32_t hyundai_lfa_press_ts;
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:

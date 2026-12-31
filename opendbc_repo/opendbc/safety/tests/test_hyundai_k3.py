@@ -42,33 +42,41 @@ class TestK3Lfa(common.SafetyTestBase):
       self.sample(pressed, **kwargs)
 
   def engage(self):
-    self.sequence([0, 0, 0, 1, 1, 0])
+    self.sequence([0, 1, 1, 0])
     self.assertTrue(self.safety.get_controls_allowed())
 
   def torque(self, value):
     return self._tx(self.msg("LKAS11", CR_Lkas_StrToqReq=value, CF_Lkas_ActToi=int(value != 0)))
 
-  def test_press_release_and_second_press(self):
+  def test_press_engage_and_second_press_cancel(self):
     self.assertFalse(self.torque(1))
-    self.sequence([0, 0, 0, 1, 1])
+    self.sample(False)
     self.assertFalse(self.safety.get_controls_allowed())
-    self.sequence([0] * 30)
+    self.sample(True)  # rising edge engages immediately
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.sequence([1, 1, 0] + [0] * 25)  # holding and releasing keeps MADS active
     self.assertTrue(self.torque(3))
-    self.sample(True)
+    self.sample(True)  # second rising edge cancels immediately
     self.assertFalse(self.safety.get_controls_allowed())
     self.assertFalse(self.torque(1))
-    self.sequence([1, 1, 0, 0, 0])
+    self.sequence([1, 1, 0, 0, 0])  # holding and releasing after cancel never re-engages
     self.assertFalse(self.safety.get_controls_allowed())
 
-  def test_invalid_presses(self):
-    for samples in ([1, 1, 1, 0], [0, 0, 1, 1, 0], [0, 0, 0, 1, 0], [0, 0, 0] + [1] * 26 + [0]):
-      self._reset_safety_hooks()
-      self.sequence(samples)
-      self.assertFalse(self.safety.get_controls_allowed())
-    for count, gap in ((2, 10000), (20, 30000), (2, 70000)):
-      self._reset_safety_hooks()
-      self.sequence([0, 0, 0] + [1] * count + [0], gap=gap)
-      self.assertFalse(self.safety.get_controls_allowed())
+  def test_boot_held_or_inhibited_held_button_rejected(self):
+    # Button held HIGH from boot must never engage, even on release
+    self._reset_safety_hooks()
+    self.sequence([1, 1, 1, 0])
+    self.assertFalse(self.safety.get_controls_allowed())
+    # Button pressed while braking must not engage when brake is released while still held
+    self._reset_safety_hooks()
+    self.sample(False, brake=True)
+    self.sample(True, brake=True)
+    self.sample(True, brake=False)
+    self.sample(False, brake=False)
+    self.assertFalse(self.safety.get_controls_allowed())
+    # Clean rising edge after idle engages normally (including quick 1-frame tap or long hold)
+    self.sample(True)
+    self.assertTrue(self.safety.get_controls_allowed())
 
   def test_inhibits_and_standstill_disengage(self):
     for param in (PARAM_REMAIN, PARAM_PAUSE, PARAM_DISENGAGE):
@@ -179,26 +187,30 @@ class TestK3Lfa(common.SafetyTestBase):
     self.assertTrue(self.safety.get_controls_allowed())
 
   def test_missing_stale_or_invalid_rx(self):
-    self.sequence([0, 0, 0, 1, 1, 0], skip="MDPS12")
+    self.sequence([0, 1, 1, 0], skip="MDPS12")
+    self.assertFalse(self.safety.get_controls_allowed())
+    # 10 Hz LVR12 (100 ms intervals) stays valid across normal 100ms+ jitter, but drops > 500ms
+    self.engage()
+    for _ in range(5):
+      self.sample(gap=110000)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.sequence([0] * 11, gap=50000, skip="LVR12")
+    self.assertFalse(self.safety.get_controls_allowed())
+    # 0x391 stale > 250ms on RX and on TX (with no intervening RX while base RX <= 500ms)
+    self.engage()
+    self.sequence([0] * 6, gap=50000, skip="BCM_PO_11")
     self.assertFalse(self.safety.get_controls_allowed())
     self.engage()
-    self.sequence([0] * 6, skip="LVR12")
-    self.assertFalse(self.safety.get_controls_allowed())
-    # 0x391 stale > 60ms on RX and on TX (with no intervening RX)
-    self.engage()
-    self.sequence([0] * 3, gap=22000, skip="BCM_PO_11")
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.engage()
-    self.safety.set_timer(self.now + 60001)
+    self.safety.set_timer(self.now + 250001)
     self.assertFalse(self.torque(1))
     self.assertFalse(self.safety.get_controls_allowed())
-    self.now += 60001
-    # All RX stale > 100ms on TX
+    self.now += 250001
+    # All RX stale > 500ms on TX
     self.engage()
-    self.safety.set_timer(self.now + 100001)
+    self.safety.set_timer(self.now + 500001)
     self.assertFalse(self.torque(1))
     self.assertFalse(self.safety.get_controls_allowed())
-    self.now += 100001
+    self.now += 500001
     self.engage()
     invalid = self.msg("SCC12", ACCMode=0)
     invalid.data[7] ^= 0x10

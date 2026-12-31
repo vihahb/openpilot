@@ -137,7 +137,7 @@ static bool hyundai_lfa_base_ready(void) {
                !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
   for (int i = 0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
     const RxStatus *status = &safety.rx_status[i];
-    if (!status->msg_seen || !is_msg_valid(i) || (safety_get_ts_elapsed(safety_ts, status->last_timestamp) > 100000U)) {
+    if (!status->msg_seen || !is_msg_valid(i) || (safety_get_ts_elapsed(safety_ts, status->last_timestamp) > 500000U)) {
       ready = false;
     }
   }
@@ -148,7 +148,6 @@ static void hyundai_lfa_activate(void) {
   safety.hyundai_lfa_active = true;
   safety.hyundai_lfa_paused = false;
   safety.hyundai_mads_remain_active = !safety_setup.hyundai_k3_mads_pause && !safety_setup.hyundai_k3_mads_disengage;
-  safety.hyundai_lfa_down = 0U;
   enter_controls();
 }
 
@@ -160,16 +159,19 @@ static void hyundai_lfa_reset(void) {
   safety.hyundai_lfa_paused = false;
   safety.hyundai_scc_allowed = false;
   safety.hyundai_mads_remain_active = false;
-  safety.hyundai_lfa_idle = 0U;
-  safety.hyundai_lfa_down = 0U;
+  safety.hyundai_lfa_seen_idle = false;
 }
 
 static void hyundai_lfa_rx(const CANPacket_t *msg) {
-  if (msg_matches(msg, 0x367U, 0U)) {  // LVR12
+  if (msg_matches(msg, 0x367U, 0U)) {  // LVR12, 10 Hz
     safety.hyundai_lfa_drive = (msg->data[4] & 0xFU) == 5U;
   }
+  const bool is_lfa_msg = msg_matches(msg, 0x391U, 0U);  // BCM_PO_11, LDA_BTN, 50 Hz
+  if (is_lfa_msg) {
+    safety.hyundai_lfa_last_ts = safety_ts;
+  }
 
-  const bool lfa_ready = hyundai_lfa_base_ready() && (safety_get_ts_elapsed(safety_ts, safety.hyundai_lfa_last_ts) <= 60000U);
+  const bool lfa_ready = hyundai_lfa_base_ready() && (safety_get_ts_elapsed(safety_ts, safety.hyundai_lfa_last_ts) <= 250000U);
   if (!lfa_ready ||
       (safety.brake_pressed && (!safety.hyundai_lfa_active || safety_setup.hyundai_k3_mads_disengage)) ||
       (safety.hyundai_lfa_active && !safety.hyundai_lfa_paused && !safety.controls_allowed)) {
@@ -204,34 +206,26 @@ static void hyundai_lfa_rx(const CANPacket_t *msg) {
     safety.cruise_engaged_prev = cruise_engaged;
   }
 
-  if (msg_matches(msg, 0x391U, 0U)) {  // BCM_PO_11, LDA_BTN, 50 Hz
-    safety.hyundai_lfa_last_ts = safety_ts;
+  if (is_lfa_msg) {
     const bool pressed = GET_BIT(msg, 4U);
     if (safety.hyundai_lfa_active) {
-      // A second press cancels immediately. Its release must never re-engage.
-      if (pressed) {
+      // A second rising edge cancels immediately; holding or releasing never re-engages.
+      if (pressed && !safety.hyundai_lfa_pressed_prev) {
         hyundai_lfa_reset();
       }
-    } else if (hyundai_lfa_base_ready() && !safety.brake_pressed) {
-      // Require three idle samples, then a complete short press. Reject a held button at boot.
+    } else if (lfa_ready && !safety.brake_pressed) {
+      // Require an observed idle sample while ready before accepting a rising edge.
       if (pressed) {
-        if (safety.hyundai_lfa_idle == 3U) {
-          if (safety.hyundai_lfa_down == 0U) {
-            safety.hyundai_lfa_press_ts = safety_ts;
-          }
-          safety.hyundai_lfa_down = safety_min_uint8(safety.hyundai_lfa_down + 1U, 26U);
-        }
-      } else {
-        const uint32_t duration = safety_get_ts_elapsed(safety_ts, safety.hyundai_lfa_press_ts);
-        if ((safety.hyundai_lfa_down >= 2U) && (safety.hyundai_lfa_down <= 25U) && (duration >= 30000U) && (duration <= 500000U)) {
+        if (!safety.hyundai_lfa_pressed_prev && safety.hyundai_lfa_seen_idle) {
           hyundai_lfa_activate();
         }
-        safety.hyundai_lfa_down = 0U;
-        safety.hyundai_lfa_idle = safety_min_uint8(safety.hyundai_lfa_idle + 1U, 3U);
+      } else {
+        safety.hyundai_lfa_seen_idle = true;
       }
     } else {
-      hyundai_lfa_reset();
+      // Inhibited: hyundai_lfa_reset() already cleared seen_idle above.
     }
+    safety.hyundai_lfa_pressed_prev = pressed;
   }
 }
 
@@ -332,7 +326,7 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     int desired_torque = from_offset((GET_BYTES_LE(msg, 0, 4) >> 16) & 0x7ffU, 1024);
     bool steer_req = GET_BIT(msg, 27U);
 
-    if (safety.hyundai_lfa_active && (!hyundai_lfa_base_ready() || (safety_get_ts_elapsed(safety_ts, safety.hyundai_lfa_last_ts) > 60000U))) {
+    if (safety.hyundai_lfa_active && (!hyundai_lfa_base_ready() || (safety_get_ts_elapsed(safety_ts, safety.hyundai_lfa_last_ts) > 250000U))) {
       hyundai_lfa_reset();
     }
     const TorqueSteeringLimits limits = safety_setup.hyundai_k3_lfa ? K3_STEERING_LIMITS :
@@ -421,7 +415,7 @@ static safety_config hyundai_init(uint16_t param) {
       HYUNDAI_COMMON_RX_CHECKS
       HYUNDAI_WHL_SPD_TCS_RX_CHECKS
       HYUNDAI_SCC12_ADDR_CHECK(0)
-      {.msg = {{0x367, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+      {.msg = {{0x367, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
       {.msg = {{0x391, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     };
     ret = BUILD_SAFETY_CFG(k3_lfa_rx_checks, HYUNDAI_TX_MSGS);

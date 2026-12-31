@@ -14,28 +14,24 @@ class LfaAction(Enum):
   ACTIVE = auto()
   PAUSED = auto()
   CANCEL = auto()
+  REFUSE = auto()
 
 
 class LfaButton:
-  """Decode LFA button edges independently of cruise. A request never grants steering permission."""
+  """Toggle LFA request on button rising edges independently of cruise. A request never grants steering permission."""
   def __init__(self):
     self.requested = False
-    self.press_frame: int | None = None
 
   def reset(self):
     self.requested = False
-    self.press_frame = None
 
-  def update_button(self, presses: Iterable[bool], frame: int) -> bool:
+  def update_button(self, presses: Iterable[bool], frame: int = 0) -> bool:
     for pressed in presses:
       if pressed:
         if self.requested:
           self.reset()  # cancel immediately, ignore the corresponding release
           break
-        self.press_frame = frame
-      elif self.press_frame is not None:
-        self.requested = 0.03 <= (frame - self.press_frame) * DT_CTRL <= 0.5
-        self.press_frame = None
+        self.requested = True
     return self.requested
 
 
@@ -55,7 +51,7 @@ class LfaSwitch(LfaButton):
   def reset(self):
     super().reset()
 
-  def update(self, CS: structs.CarState, frame: int) -> bool:
+  def update(self, CS: structs.CarState, frame: int = 0) -> bool:
     cruise_rising = CS.cruiseState.enabled and not self.cruise_prev
     self.cruise_prev = CS.cruiseState.enabled
 
@@ -68,7 +64,6 @@ class LfaSwitch(LfaButton):
         self.reset()
         return False
       self.requested = True
-      self.press_frame = None
 
     return self.update_button((b.pressed for b in CS.buttonEvents if b.type == Button.lkas), frame)
 
@@ -86,8 +81,13 @@ class K3Lfa:
     self.expect_panda_off = False
     self.wait_start: int | None = None
 
-  def reset(self, panda_controls_allowed: bool = False) -> LfaAction:
-    action = LfaAction.CANCEL if self.active else LfaAction.OFF
+  def reset(self, panda_controls_allowed: bool = False, *, refuse: bool = False) -> LfaAction:
+    if self.active:
+      action = LfaAction.CANCEL
+    elif refuse:
+      action = LfaAction.REFUSE
+    else:
+      action = LfaAction.OFF
     self.switch.reset()
     self.active = False
     self.paused = False
@@ -95,39 +95,47 @@ class K3Lfa:
     self.wait_start = None
     return action
 
-  def update(self, CS: structs.CarState, enabled: bool, frame: int, pandas, valid: bool) -> LfaAction:
+  def update(self, CS: structs.CarState, enabled: bool, frame: int, pandas, valid: bool, cs_updated: bool = True) -> LfaAction:
+    lkas_pressed = cs_updated and any(b.pressed and b.type == Button.lkas for b in CS.buttonEvents)
+    scc_rising_raw = cs_updated and CS.cruiseState.enabled and not self.switch.cruise_prev and not CS.blockPcmEnable
+    engage_attempt = not self.active and (lkas_pressed or scc_rising_raw)
+
     if not CS.canValid or CS.canTimeout:
       self.switch.cruise_prev = False
-      return self.reset()
+      return self.reset(refuse=engage_attempt)
 
     if not valid or len(pandas) != 1:
-      self.switch.cruise_prev = CS.cruiseState.enabled
-      return self.reset()
+      if cs_updated:
+        self.switch.cruise_prev = CS.cruiseState.enabled
+      return self.reset(refuse=engage_attempt)
     ps = pandas[0]
+    panda_fault = (ps.faultStatus == log.PandaState.FaultStatus.faultPerm
+                   or log.PandaState.FaultType.relayMalfunction in ps.faults)
     if (ps.safetyModel != structs.CarParams.SafetyModel.hyundai or ps.safetyParam != self.safety_param
-        or ps.alternativeExperience != 0 or ps.safetyRxChecksInvalid or ps.heartbeatLost
-        or ps.faultStatus != log.PandaState.FaultStatus.none or len(ps.faults)):
-      self.switch.cruise_prev = CS.cruiseState.enabled
-      return self.reset(ps.controlsAllowed)
+        or ps.alternativeExperience != 0 or ps.safetyRxChecksInvalid or ps.heartbeatLost or panda_fault):
+      if cs_updated:
+        self.switch.cruise_prev = CS.cruiseState.enabled
+      return self.reset(ps.controlsAllowed, refuse=engage_attempt)
 
     if not ps.controlsAllowed:
       self.expect_panda_off = False
 
     # A failed entry, a generic disable or a permission left over from another engagement
     # must never become a delayed enable. Require controlsAllowed to clear before any new request.
-    scc_rising_valid = CS.cruiseState.enabled and not self.switch.cruise_prev and not CS.blockPcmEnable and not CS.brakePressed
+    scc_rising_valid = scc_rising_raw and not CS.brakePressed
     if self.active != enabled:
-      self.switch.cruise_prev = CS.cruiseState.enabled
+      if cs_updated:
+        self.switch.cruise_prev = CS.cruiseState.enabled
       return self.reset(ps.controlsAllowed)
     if self.expect_panda_off or (not self.active and ps.controlsAllowed and not self.switch.requested
-                                 and self.switch.press_frame is None and not scc_rising_valid):
-      self.switch.cruise_prev = CS.cruiseState.enabled
-      return self.reset(ps.controlsAllowed)
+                                 and not lkas_pressed and not scc_rising_valid):
+      if cs_updated:
+        self.switch.cruise_prev = CS.cruiseState.enabled
+      return self.reset(ps.controlsAllowed, refuse=engage_attempt)
 
-    if not self.switch.update(CS, frame):
-      if self.switch.press_frame is not None:
-        return LfaAction.OFF
-      return self.reset(ps.controlsAllowed)
+    requested = self.switch.update(CS, frame) if cs_updated else self.switch.requested
+    if not requested:
+      return self.reset(ps.controlsAllowed, refuse=engage_attempt)
 
     if self.active:
       if self.brake_mode == MadsBrakeMode.PAUSE and CS.brakePressed:
@@ -141,15 +149,15 @@ class K3Lfa:
       if self.paused:
         if self.wait_start is None:
           self.wait_start = frame
-        if (frame - self.wait_start) * DT_CTRL <= 0.25:
+        if (frame - self.wait_start) * DT_CTRL <= 0.35:
           return LfaAction.ACTIVE
       return self.reset(ps.controlsAllowed)
 
-    # The 10 Hz Panda report can lag the LFA release or SCC rising edge. No retry after one enable event.
+    # The 10 Hz Panda report can lag the LFA press or SCC rising edge. No retry after one enable event.
     if self.wait_start is None:
       self.wait_start = frame
-    if (frame - self.wait_start) * DT_CTRL > 0.25:
-      return self.reset(ps.controlsAllowed)
+    if (frame - self.wait_start) * DT_CTRL > 0.35:
+      return self.reset(ps.controlsAllowed, refuse=True)
     if ps.controlsAllowed:
       self.active = True
       self.paused = False

@@ -248,7 +248,7 @@ class SelfdriveD:
     lfa = LfaAction.OFF
     if self.k3_lfa is not None:
       valid = self.sm.all_checks(['pandaStates']) and self.sm.frame - self.sm.recv_frame['pandaStates'] <= int(0.25 / DT_CTRL)
-      lfa = self.k3_lfa.update(CS, self.enabled, self.sm.frame, self.sm['pandaStates'], valid and CS is not self.CS_prev)
+      lfa = self.k3_lfa.update(CS, self.enabled, self.sm.frame, self.sm['pandaStates'], valid, CS is not self.CS_prev)
       if not CS.canValid and lfa == LfaAction.CANCEL:
         self.events.add(EventName.buttonCancel)
 

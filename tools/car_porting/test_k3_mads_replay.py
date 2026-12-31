@@ -19,7 +19,7 @@ class TestButtonStudy(unittest.TestCase):
 
   def enabled_study(self, mode):
     study = ButtonStudy(mode)
-    self.assertFalse(study.sample(self.cs, 0, [True]))
+    self.assertTrue(study.sample(self.cs, 0, [True]))
     self.assertTrue(study.sample(self.cs, 10, [False]))
     return study
 

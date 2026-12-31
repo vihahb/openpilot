@@ -108,12 +108,13 @@ class TestK3Lfa(unittest.TestCase):
     self.enabled = False
     self.last_action = LfaAction.OFF
 
-  def step(self, frame, press=None, valid=True, extra=None, buttons=None):
-    if buttons is not None:
-      self.cs.buttonEvents = buttons
-    else:
-      self.cs.buttonEvents = [] if press is None else [{'type': 'lkas', 'pressed': press}]
-    self.last_action = self.lfa.update(self.cs, self.enabled, frame, [self.panda], valid)
+  def step(self, frame, press=None, valid=True, extra=None, buttons=None, cs_updated=True):
+    if cs_updated:
+      if buttons is not None:
+        self.cs.buttonEvents = buttons
+      else:
+        self.cs.buttonEvents = [] if press is None else [{'type': 'lkas', 'pressed': press}]
+    self.last_action = self.lfa.update(self.cs, self.enabled, frame, [self.panda], valid, cs_updated)
     events = self.events.update(self.cs, self.prev, self.cc, self.last_action)
     if self.cs.brakePressed and self.last_action not in (LfaAction.ACTIVE, LfaAction.PAUSED) and (
         not self.prev.brakePressed or not self.cs.standstill):
@@ -129,8 +130,10 @@ class TestK3Lfa(unittest.TestCase):
 
   def engage(self):
     self.step(0, True)
-    self.step(12, False)
     self.assertFalse(self.enabled)
+    # Missed carState IPC ticks (cs_updated=False) must never drop the pending request or re-fire buttonEvents
+    self.step(5, cs_updated=False)
+    self.step(12, False)
     self.panda.controlsAllowed = True
     self.assertIn(Event.buttonEnable, self.step(21))
     self.assertTrue(self.cc.latActive)
@@ -185,14 +188,14 @@ class TestK3Lfa(unittest.TestCase):
     self.assertFalse(self.lfa.paused)
     self.assertTrue(self.enabled and self.cc.latActive)
 
-    # Pause timeout if Panda does not re-allow controls within 0.25s after brake release
+    # Pause timeout if Panda does not re-allow controls within 0.35s after brake release
     self.cs.brakePressed = True
     self.panda.controlsAllowed = False
     self.step(50)
     self.cs.brakePressed = False
     self.step(51)
     self.assertTrue(self.enabled)
-    self.step(78)  # > 0.25s without controlsAllowed
+    self.step(88)  # > 0.35s without controlsAllowed
     self.assertFalse(self.enabled)
 
     # 3) Disengage: braking immediately disengages MADS and releasing brake never resumes
@@ -333,7 +336,7 @@ class TestK3Lfa(unittest.TestCase):
 
   def test_request_and_permission_are_separate(self):
     switch = LfaSwitch(MadsBrakeMode.REMAIN_ACTIVE)
-    for frame, pressed, brake, expected in ((0, True, False, False), (10, False, False, True), (20, None, True, True),
+    for frame, pressed, brake, expected in ((0, True, False, True), (10, False, False, True), (20, None, True, True),
                                              (30, None, False, True), (40, True, False, False), (50, False, False, False)):
       self.cs.brakePressed = brake
       self.cs.buttonEvents = [] if pressed is None else [{'type': 'lkas', 'pressed': pressed}]
@@ -368,34 +371,44 @@ class TestK3Lfa(unittest.TestCase):
     self.step(23)
     self.assertFalse(self.enabled)
 
-  def test_can2_fault_prevents_entry_and_recovery_needs_fresh_press(self):
+  def test_benign_can2_temp_fault_allows_mads_while_perm_or_relay_blocks(self):
+    # Real Kia K3 logs latch faultTemp + interruptRateCan2 on CAN2; MADS and SCC must engage normally
     self.panda.faultStatus = 'faultTemp'
     self.panda.faults = ['interruptRateCan2']
-    self.step(0, True)
-    self.step(10, False)
-    self.panda.controlsAllowed = True
-    self.step(15)
-    self.assertFalse(self.enabled)
-    self.panda.faultStatus = 'none'
-    self.panda.faults = []
-    self.step(20)
-    self.assertFalse(self.enabled)
-    self.panda.controlsAllowed = False
-    self.step(25)
+    self.engage()
+    self.step(25, cs_updated=False)  # missed carState sample while active must not cancel MADS
+    self.assertTrue(self.enabled and self.cc.latActive)
+    # Permanent fault or relayMalfunction must immediately block/cancel
+    self.panda.faultStatus = 'faultPerm'
+    self.step(26)
     self.assertFalse(self.enabled)
 
-  def test_invalid_requests(self):
-    for press, release, ack in ((False, 12, 13), (True, 1, 2), (True, 51, 52), (True, 10, 36)):
-      self.setUp()
-      self.step(0, press)
-      self.step(release, False)
-      self.panda.controlsAllowed = True
-      self.step(ack)
-      self.assertFalse(self.enabled)
+  def test_inhibited_press_emits_no_entry_refuse_feedback(self):
+    # Pressing LFA while stopped or braking emits buttonEnable + NO_ENTRY alert instead of silent ignore
+    self.cs.standstill = True
+    self.cs.vEgo = 0.0
+    names = self.step(0, True)
+    self.assertEqual(self.last_action, LfaAction.REFUSE)
+    self.assertIn(Event.belowEngageSpeed, names)
+    self.assertIn(Event.buttonEnable, names)
+    self.assertFalse(self.enabled)
+
+    # Unreleased press or delayed ack > 0.35s also times out cleanly without engaging
+    self.setUp()
+    self.step(0, False)
+    self.panda.controlsAllowed = True
+    self.step(5)
+    self.assertFalse(self.enabled)
+    self.setUp()
+    self.step(0, True)
+    self.step(40)  # > 0.35s without Panda controlsAllowed
+    self.panda.controlsAllowed = True
+    self.step(41)
+    self.assertFalse(self.enabled)
 
   def test_panda_must_agree(self):
     for attr, value in (('controlsAllowed', False), ('safetyParam', 0), ('safetyModel', 'noOutput'), ('alternativeExperience', 1),
-                        ('heartbeatLost', True), ('safetyRxChecksInvalid', True), ('faults', ['relayMalfunction']), ('faultStatus', 'faultTemp')):
+                        ('heartbeatLost', True), ('safetyRxChecksInvalid', True), ('faults', ['relayMalfunction']), ('faultStatus', 'faultPerm')):
       self.setUp()
       self.engage()
       setattr(self.panda, attr, value)
