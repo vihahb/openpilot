@@ -142,7 +142,7 @@ class Controls:
       new_desired_curvature = raw_desired_curvature
       if self.k3_curve_margin is not None:
         new_desired_curvature = self.k3_curve_margin.update_from_model(
-          self.k3_curve_mode, CC.latActive, CS, model_v2, raw_desired_curvature
+          self.k3_curve_mode, CC.latActive, CS, model_v2, raw_desired_curvature, self.curvature
         )
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
     lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
@@ -154,9 +154,10 @@ class Controls:
     if self.k3_curve_diag is not None:
       trim = self.k3_curve_margin.trim if self.k3_curve_margin is not None else 0.0
       edge_trim = self.k3_curve_margin.edge_trim if self.k3_curve_margin is not None else 0.0
+      unwind_trim = self.k3_curve_margin.unwind_trim if self.k3_curve_margin is not None else 0.0
       self.k3_curve_diag.record(self.k3_curve_mode, CC.latActive, CS, model_v2,
                                 raw_desired_curvature, new_desired_curvature, self.curvature,
-                                trim, float(steer), self.steer_limited_by_safety, edge_trim)
+                                trim, float(steer), self.steer_limited_by_safety, edge_trim, unwind_trim)
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:
       actuators.curvature = float(lateral_output)

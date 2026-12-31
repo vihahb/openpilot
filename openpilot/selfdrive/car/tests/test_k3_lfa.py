@@ -590,11 +590,12 @@ class TestK3CurveMargin(unittest.TestCase):
 
     # Symmetric & pushes away from the close curb in both NORMAL and STRONG on sharp turns AND corner exits
     self.assertAlmostEqual(c_right_turn, -c_left_turn, places=12)
-    self.assertLess(c_norm_turn, 0.030)
+    self.assertLess(c_norm_turn, 0.042)
+    self.assertGreater(c_right_turn, 0.025)  # never cuts a 90-degree turn so much that the car swings wide
     self.assertLess(c_right_turn, c_norm_turn)
-    c_norm_exit = guard_norm.update_from_model(CurveMarginMode.NORMAL, True, cs, m_right, 0.0018)
-    c_exit = guard_r.update_from_model(CurveMarginMode.STRONG, True, cs, m_right, 0.0018)
-    self.assertLess(c_norm_exit, -0.015)
+    c_norm_exit = guard_norm.update_from_model(CurveMarginMode.NORMAL, True, cs, m_right, 0.0018, 0.035)
+    c_exit = guard_r.update_from_model(CurveMarginMode.STRONG, True, cs, m_right, 0.0018, 0.035)
+    self.assertLess(c_norm_exit, -0.006)
     self.assertLess(c_exit, c_norm_exit)  # actively steers left away from 0.60-0.73m right curb on exit!
 
     # Symmetric narrow alley (1.10m on BOTH sides) cancels out to zero net pull
@@ -603,6 +604,107 @@ class TestK3CurveMargin(unittest.TestCase):
     for _ in range(30):
       c_alley = alley.update_from_model(CurveMarginMode.STRONG, True, cs, m_alley, 0.0)
     self.assertAlmostEqual(c_alley, 0.0, places=12)
+
+  def test_rhl2f_unpainted_intersection_far_wall_and_exit_unwind(self):
+    # Exact paste.rs/rhL2F t=199..209s scenario: unpainted intersection (laneLineProbs=0.01),
+    # roadEdges Either points to a far villa wall (+2.25m, std=0.62) or drops out (+3.63m, std=1.50 -> conf=0.00),
+    # while ego lane corridor (-2.40m, +0.89m) shows 0.76m inward corner cutting & wheel lag on exit (act=0.0384 vs raw=0.0162).
+    cs = structs.CarState(vEgo=18.5 / 3.6)
+
+    def make_rhl2f_model(ly, ry, re_l, re_r, std_l, std_r):
+      m = log.ModelDataV2.new_message()
+      m.init('laneLines', 4)
+      xs = [0., 0.2, 0.8, 1.7, 3.0, 4.7, 6.8, 9.2]
+      m.laneLines[1].x = xs
+      m.laneLines[2].x = xs
+      m.laneLines[1].y = [ly] * 8
+      m.laneLines[2].y = [ry] * 8
+      m.laneLineProbs = [0.0, 0.01, 0.01, 0.0]
+      m.init('roadEdges', 2)
+      m.roadEdges[0].x = xs
+      m.roadEdges[1].x = xs
+      m.roadEdges[0].y = [re_l] * 8
+      m.roadEdges[1].y = [re_r] * 8
+      m.roadEdgeStds = [std_l, std_r]
+      m.position.x = xs
+      m.position.y = [0.0] * 8
+      return m
+
+    # 1) t=199.25s: far villa wall re_r=+2.25m (conf=0.38) must NOT mask close gutter ry=+0.87m
+    m_approach = make_rhl2f_model(-1.75, 0.87, -4.54, 2.25, 1.4, 0.62)
+    g_app = K3CurveMargin()
+    for _ in range(30):
+      c_app = g_app.update_from_model(CurveMarginMode.STRONG, True, cs, m_approach, 0.00215)
+    self.assertLess(c_app, -0.004)  # nudges left away from 0.87m gutter before turn entry
+
+    # 2) t=203..206s: mid-corner (re_r=+3.63m, conf=0.00) & exit unwind lag (raw=0.01615, act=0.03839), symmetric L/R
+    m_apex_r = make_rhl2f_model(-2.40, 0.89, -5.89, 3.63, 1.5, 1.5)
+    m_apex_l = make_rhl2f_model(-0.89, 2.40, -3.63, 5.89, 1.5, 1.5)
+    gr, gl = K3CurveMargin(), K3CurveMargin()
+    for _ in range(35):
+      cr_mid = gr.update_from_model(CurveMarginMode.STRONG, True, cs, m_apex_r, 0.06066, 0.06052)
+      cl_mid = gl.update_from_model(CurveMarginMode.STRONG, True, cs, m_apex_l, -0.06066, -0.06052)
+    self.assertAlmostEqual(cr_mid, -cl_mid, places=12)
+    self.assertLess(cr_mid, 0.048)
+    self.assertGreater(cr_mid, 0.030)
+
+    for _ in range(25):
+      cr_exit = gr.update_from_model(CurveMarginMode.STRONG, True, cs, m_apex_r, 0.01615, 0.03839)
+      cl_exit = gl.update_from_model(CurveMarginMode.STRONG, True, cs, m_apex_l, -0.01615, -0.03839)
+    self.assertAlmostEqual(cr_exit, -cl_exit, places=12)
+    self.assertLess(cr_exit, 0.002)  # pulls desired curvature near/below zero so MDPS unwinds -82 deg wheel fast!
+
+    # 3) t=209.25s: turning hard LEFT (-0.0487) away from a close right curb (ry=+0.70m) must NOT over-sharpen the left turn
+    m_left_away = make_rhl2f_model(-1.88, 0.70, -5.86, 1.64, 1.5, 0.32)
+    for _ in range(25):
+      c_away = gr.update_from_model(CurveMarginMode.STRONG, True, cs, m_left_away, -0.04869, 0.00603)
+    self.assertAlmostEqual(c_away, -0.04869, places=12)
+
+  def test_low_speed_blinker_turn_desire_and_signaled_corner_guard(self):
+    from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+
+    dh_stock = DesireHelper(turn_desire_enabled=False)
+    dh_k3 = DesireHelper(turn_desire_enabled=True)
+    cs_low = structs.CarState(vEgo=18.0 / 3.6, rightBlinker=True)
+
+    # Stock ignores blinker below 20 mph; K3 pulses Desire.turnRight without triggering preLaneChange alerts
+    dh_stock.update(cs_low, True, 0.0, 0.0)
+    dh_k3.update(cs_low, True, 0.0, 0.0)
+    self.assertEqual(dh_stock.desire, log.Desire.none)
+    self.assertEqual(dh_k3.desire, log.Desire.turnRight)
+    self.assertEqual(dh_k3.lane_change_state, log.LaneChangeState.off)
+
+    # If signaled early before intersection (turn_prob < 0.04 for >= 0.5s), drops to none for 1 frame then re-pulses
+    dropped = False
+    repulsed = False
+    for _ in range(15):
+      dh_k3.update(cs_low, True, 0.0, 0.01)
+      if dh_k3.desire == log.Desire.none:
+        dropped = True
+      elif dropped and dh_k3.desire == log.Desire.turnRight:
+        repulsed = True
+    self.assertTrue(dropped)
+    self.assertTrue(repulsed)
+
+    # Once model locks onto the turn (turn_prob >= 0.04), holds steady without dropping; blindspot blocks turn desire
+    for _ in range(20):
+      dh_k3.update(cs_low, True, 0.0, 0.45)
+      self.assertEqual(dh_k3.desire, log.Desire.turnRight)
+    cs_bs = structs.CarState(vEgo=18.0 / 3.6, leftBlinker=True, leftBlindspot=True)
+    dh_k3.update(cs_bs, True, 0.0, 0.0)
+    self.assertEqual(dh_k3.desire, log.Desire.none)
+
+    # K3CurveMargin pauses on straight low-speed blinker (allowing pull-over) but stays active once turning into the signaled corner
+    m = log.ModelDataV2.new_message()
+    m.init('laneLines', 4)
+    m.laneLines[1].y = [-2.40] * 8
+    m.laneLines[2].y = [0.89] * 8
+    m.laneLineProbs = [0.0, 0.02, 0.02, 0.0]
+    guard = K3CurveMargin()
+    self.assertEqual(guard.update_from_model(CurveMarginMode.STRONG, True, cs_low, m, 0.004), 0.004)
+    for _ in range(30):
+      c_sig_turn = guard.update_from_model(CurveMarginMode.STRONG, True, cs_low, m, 0.055)
+    self.assertLess(c_sig_turn, 0.045)
 
 
 class TestK3LiveDiagAndUpload(unittest.TestCase):

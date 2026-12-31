@@ -188,19 +188,24 @@ class K3CurveDiagTracker:
 
   def record(self, mode: CurveMarginMode, lat_active: bool, CS, model_v2,
              raw_curv: float, adj_curv: float, act_curv: float, trim: float,
-             torque: float, steer_limited: bool, edge_trim: float = 0.0) -> None:
+             torque: float, steer_limited: bool, edge_trim: float = 0.0, unwind_trim: float = 0.0) -> None:
     self._frame += 1
     mode_changed = mode != self._last_mode
     self._last_mode = mode
 
-    curving = lat_active and (abs(raw_curv) >= 0.0015 or trim > 1e-4 or abs(edge_trim) > 1e-4)
+    curving = lat_active and (abs(raw_curv) >= 0.0015 or trim > 1e-4 or abs(edge_trim) > 1e-4 or abs(unwind_trim) > 1e-5
+                              or bool(CS.leftBlinker or CS.rightBlinker))
     due = (self._frame - self._last_emit_frame) >= self.SAMPLE_FRAMES
     if not mode_changed and not (curving and due):
       return
 
     left_y = right_y = lane_w = inside_gap = inside_shift = prob = 0.0
     re_ly = re_ry = re_lconf = re_rconf = 0.0
+    turn_l = turn_r = 0.0
     try:
+      if hasattr(model_v2, "meta") and len(model_v2.meta.desireState) >= 3:
+        turn_l = float(model_v2.meta.desireState[1])
+        turn_r = float(model_v2.meta.desireState[2])
       if len(model_v2.roadEdges) >= 2 and len(model_v2.roadEdgeStds) >= 2:
         if len(model_v2.roadEdges[0].y):
           re_ly = float(model_v2.roadEdges[0].y[0])
@@ -236,6 +241,10 @@ class K3CurveDiagTracker:
       act_curv=round(float(act_curv), 6),
       trim=round(float(trim), 4),
       edge_trim=round(float(edge_trim), 4),
+      unwind_trim=round(float(unwind_trim), 5),
+      blinker=("LR" if (CS.leftBlinker and CS.rightBlinker) else ("L" if CS.leftBlinker else ("R" if CS.rightBlinker else ""))),
+      turn_l=round(turn_l, 2),
+      turn_r=round(turn_r, 2),
       left_y=round(left_y, 3),
       right_y=round(right_y, 3),
       re_ly=round(re_ly, 3),
