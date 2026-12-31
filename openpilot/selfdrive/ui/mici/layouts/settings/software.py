@@ -63,10 +63,11 @@ class CheckUpdateButton(BigButton):
     self._hide_value_t: float | None = None
     self._state: UpdaterState = UpdaterState.IDLE
 
-    ui_state.add_offroad_transition_callback(self.offroad_transition)
+    ui_state.add_offroad_transition_callback(self.refresh_enabled)
+    ui_state.add_engaged_transition_callback(self.refresh_enabled)
 
-  def offroad_transition(self):
-    if ui_state.is_offroad():
+  def refresh_enabled(self):
+    if not ui_state.engaged and self._state == UpdaterState.IDLE:
       self.set_enabled(True)
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
@@ -104,7 +105,7 @@ class CheckUpdateButton(BigButton):
   def _update_state(self):
     super()._update_state()
 
-    if ui_state.started:
+    if ui_state.engaged:
       self.set_enabled(False)
       return
 
@@ -160,6 +161,7 @@ class CheckUpdateButton(BigButton):
           self.set_value("")
           self.set_icon(self._txt_update_icon)
       else:
+        self.set_enabled(True)
         if self.get_value() != "":
           self.set_value("")
 
@@ -170,7 +172,9 @@ class CheckUpdateButton(BigButton):
 class InstallUpdateButton(BigButton):
   def __init__(self):
     super().__init__("install now", "", gui_app.texture("icons_mici/settings/device/reboot.png", 64, 70))
-    self.set_visible(lambda: ui_state.is_offroad() and ui_state.params.get_bool("UpdateAvailable"))
+    self._installing = False
+    self.set_visible(lambda: ui_state.params.get_bool("UpdateAvailable"))
+    self.set_enabled(lambda: not ui_state.engaged and not self._installing)
 
   def _update_state(self):
     super()._update_state()
@@ -183,7 +187,7 @@ class InstallUpdateButton(BigButton):
   def _handle_mouse_release(self, mouse_pos: MousePos):
     super()._handle_mouse_release(mouse_pos)
 
-    self.set_enabled(False)
+    self._installing = True
 
     def run():
       ui_state.params.put_bool("DoReboot", True, block=True)
@@ -223,7 +227,7 @@ class TargetBranchButton(BigButton):
     self._check_update_btn = check_update_btn
     self.set_click_callback(self._on_click)
     self.set_visible(not ui_state.params.get_bool("IsTestedBranch"))
-    self.set_enabled(lambda: ui_state.is_offroad())
+    self.set_enabled(lambda: not ui_state.engaged)
 
   def _update_state(self):
     super()._update_state()

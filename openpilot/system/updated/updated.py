@@ -462,8 +462,13 @@ def main() -> None:
         # ensure we have some params written soon after startup
         updater.set_params(False, update_failed_count, exception)
 
-        if not system_time_valid() or first_run:
+        if not system_time_valid() or (first_run and wait_helper.user_request == UserRequest.NONE):
           first_run = False
+          wait_helper.sleep(60)
+          continue
+
+        first_run = False
+        if params.get_bool("IsEngaged") and wait_helper.user_request == UserRequest.NONE:
           wait_helper.sleep(60)
           continue
 
