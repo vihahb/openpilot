@@ -19,7 +19,17 @@ static void hyundai_common_init(uint16_t param) {
   const uint16_t HYUNDAI_PARAM_ALT_LIMITS = 64;  // TODO: shift this down with the rest of the common flags
   const uint16_t HYUNDAI_PARAM_FCEV_GAS = 256;
   const uint16_t HYUNDAI_PARAM_ALT_LIMITS_2 = 512;
+  const uint16_t HYUNDAI_PARAM_K3_LFA = 1024U;
+  const uint16_t HYUNDAI_PARAM_K3_MADS_PAUSE = 2048U;
+  const uint16_t HYUNDAI_PARAM_K3_MADS_DISENGAGE = 4096U;
 
+  // Dedicated classic CAN MADS profiles. Never combine with longitudinal, legacy, CAN FD or alternative limits.
+  const bool k3_remain = (param == HYUNDAI_PARAM_K3_LFA);
+  const bool k3_pause = (param == (HYUNDAI_PARAM_K3_LFA | HYUNDAI_PARAM_K3_MADS_PAUSE));
+  const bool k3_disengage = (param == (HYUNDAI_PARAM_K3_LFA | HYUNDAI_PARAM_K3_MADS_DISENGAGE));
+  safety_setup.hyundai_k3_lfa = (safety_setup.current_safety_mode == SAFETY_HYUNDAI) && (k3_remain || k3_pause || k3_disengage);
+  safety_setup.hyundai_k3_mads_pause = safety_setup.hyundai_k3_lfa && k3_pause;
+  safety_setup.hyundai_k3_mads_disengage = safety_setup.hyundai_k3_lfa && k3_disengage;
   safety_setup.hyundai_ev_gas_signal = GET_FLAG(param, HYUNDAI_PARAM_EV_GAS);
   safety_setup.hyundai_hybrid_gas_signal = !safety_setup.hyundai_ev_gas_signal && GET_FLAG(param, HYUNDAI_PARAM_HYBRID_GAS);
   safety_setup.hyundai_camera_scc = GET_FLAG(param, HYUNDAI_PARAM_CAMERA_SCC);

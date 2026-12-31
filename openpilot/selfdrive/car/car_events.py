@@ -2,9 +2,11 @@ from openpilot.cereal import log
 from opendbc.car.structs import car
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.hyundai.k3 import is_k3_lfa
 from opendbc.car.interfaces import MAX_CTRL_SPEED
 from opendbc.car.toyota.values import ToyotaFlags
 
+from openpilot.selfdrive.car.k3_lfa import LfaAction
 from openpilot.selfdrive.selfdrived.events import Events
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -22,11 +24,11 @@ class CarEvents:
     self.no_steer_warning = False
     self.silent_steer_warning = True
 
-  def update(self, CS: car.CarState, CS_prev: car.CarState, CC: car.CarControl):
+  def update(self, CS: car.CarState, CS_prev: car.CarState, CC: car.CarControl, lfa: LfaAction = LfaAction.OFF):
     if self.CP.brand in ('body', 'mock'):
       return Events()
 
-    events = self.create_common_events(CS, CS_prev)
+    events = self.create_common_events(CS, CS_prev, lfa)
 
     if self.CP.brand == 'chrysler':
       # Low speed steer alert hysteresis logic
@@ -93,12 +95,16 @@ class CarEvents:
 
     return events
 
-  def create_common_events(self, CS: structs.CarState, CS_prev: car.CarState):
+  def create_common_events(self, CS: structs.CarState, CS_prev: car.CarState, lfa: LfaAction = LfaAction.OFF):
     events = Events()
 
     CI = interfaces[self.CP.carFingerprint]
     # TODO: cleanup the honda-specific logic
-    pcm_enable = self.CP.pcmCruise and self.CP.brand != 'honda'
+    k3_mads = is_k3_lfa(self.CP)
+    if lfa != LfaAction.OFF and not k3_mads:
+      lfa = LfaAction.OFF
+    lfa_only = k3_mads and not CS.cruiseState.enabled
+    pcm_enable = self.CP.pcmCruise and self.CP.brand != 'honda' and not k3_mads
     # TODO: on some hyundai cars, the cancel button is also the pause/resume button,
     # so only use it for cancel when running openpilot longitudinal
     allow_button_cancel = self.CP.brand != 'hyundai'
@@ -111,7 +117,7 @@ class CarEvents:
       events.add(EventName.wrongGear)
     if CS.gearShifter == GearShifter.reverse:
       events.add(EventName.reverseGear)
-    if not CS.cruiseState.available:
+    if not CS.cruiseState.available and not k3_mads:
       events.add(EventName.wrongCarMode)
     if CS.espDisabled:
       events.add(EventName.espDisabled)
@@ -135,13 +141,13 @@ class CarEvents:
       events.add(EventName.accFaulted)
     if CS.carNotReady:
       events.add(EventName.carNotReady)
-    if CS.steeringPressed:
+    if CS.steeringPressed or lfa == LfaAction.PAUSED:
       events.add(EventName.steerOverride)
     if CS.steeringDisengage and not CS_prev.steeringDisengage:
       events.add(EventName.steerDisengage)
     if CS.brakePressed and CS.standstill:
       events.add(EventName.preEnableStandstill)
-    if CS.gasPressed:
+    if CS.gasPressed and not lfa_only:
       events.add(EventName.gasPressedOverride)
     if CS.vehicleSensorsInvalid:
       events.add(EventName.vehicleSensorsInvalid)
@@ -149,8 +155,10 @@ class CarEvents:
       events.add(EventName.invalidLkasSetting)
     if CS.lowSpeedAlert:
       events.add(EventName.belowSteerSpeed)
-    if CS.buttonEnable:
+    if CS.buttonEnable or lfa == LfaAction.ENGAGE:
       events.add(EventName.buttonEnable)
+    if lfa == LfaAction.CANCEL:
+      events.add(EventName.buttonCancel)
 
     # Handle cancel button presses
     for b in CS.buttonEvents:

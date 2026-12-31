@@ -66,6 +66,9 @@ class HyundaiSafetyFlags(IntFlag):
   CANFD_LKA_STEER_MSG_ALT = 128
   FCEV_GAS = 256
   ALT_LIMITS_2 = 512
+  K3_LFA = 1024
+  K3_MADS_PAUSE = 2048
+  K3_MADS_DISENGAGE = 4096
 
 
 # Hyundai/Kia/Genesis SCC (Smart Cruise Control) and steering architecture:
@@ -148,6 +151,7 @@ class HyundaiFlags(IntFlag):
   ALT_LIMITS_2 = 2 ** 26
 
   HAS_BSM = 2 ** 27  # blind spot monitoring
+  K3_LFA_AVAILABLE = 2 ** 28
 
 
 @dataclass

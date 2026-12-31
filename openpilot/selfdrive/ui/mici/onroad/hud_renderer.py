@@ -2,6 +2,7 @@ import math
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass
+from opendbc.car.hyundai.k3 import MadsBrakeMode, is_k3_lfa, k3_mads_brake_mode
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.mici.onroad import DIMMED_ICON_ALPHA, glow_highlight_texture
 from openpilot.selfdrive.ui.mici.onroad.confidence_ball import SHADOW_OFFSET, SHADOW_SIGMA
@@ -96,6 +97,8 @@ class HudRenderer(Widget):
     self.speed: float = 0.0
     self.v_ego_cluster_seen: bool = False
     self._engaged: bool = False
+    self._lfa_only = False
+    self._mads_paused = False
     self._chestnut_fade_time: float = 0
 
     self._can_draw_top_icons = True
@@ -146,6 +149,8 @@ class HudRenderer(Widget):
       self._set_speed_changed_time = rl.get_time()
       self._show_personality = True
     self._personality = personality
+    self._lfa_only = False
+    self._mads_paused = False
     if not ui_state.received_since_started("carState"):
       self.is_cruise_set = False
       self.set_speed = SET_SPEED_NA
@@ -156,6 +161,9 @@ class HudRenderer(Widget):
 
     set_speed = car_state.vCruiseCluster
     engaged = sm['selfdriveState'].enabled
+    k3_mads = engaged and ui_state.CP is not None and is_k3_lfa(ui_state.CP)
+    self._mads_paused = k3_mads and car_state.brakePressed and k3_mads_brake_mode(ui_state.CP) == MadsBrakeMode.PAUSE
+    self._lfa_only = k3_mads and not car_state.cruiseState.enabled
     if (set_speed != self.set_speed and engaged) or (engaged and not self._engaged):
       self._set_speed_changed_time = rl.get_time()
       self._show_personality = False
@@ -179,8 +187,16 @@ class HudRenderer(Widget):
 
     self._torque_bar.render(rect)
 
-    if self.is_cruise_set:
+    if self._mads_paused or self._lfa_only:
+      self._set_speed_alpha = float(self._can_draw_top_icons)
+      if self._can_draw_top_icons:
+        subtitle = "Brake paused" if self._mads_paused else "Manual speed"
+        _draw_text(self._font_bold, tr("MADS"), rl.Vector2(rect.x + 17, rect.y + 6), 52, 1.0, rect)
+        _draw_text(self._font_semi_bold, tr(subtitle), rl.Vector2(rect.x + 17, rect.y + 64), FONT_SIZES.max_speed, 1.0, rect)
+    elif self.is_cruise_set:
       self._draw_set_speed(rect)
+    else:
+      self._set_speed_alpha = 0.0
 
     self._draw_model_source(rect)
 

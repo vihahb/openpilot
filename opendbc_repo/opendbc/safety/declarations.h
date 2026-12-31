@@ -327,6 +327,15 @@ typedef struct {
   bool honda_fwd_brake;
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
+  bool hyundai_lfa_drive;
+  bool hyundai_lfa_active;
+  bool hyundai_lfa_paused;
+  bool hyundai_scc_allowed;
+  bool hyundai_mads_remain_active;
+  uint8_t hyundai_lfa_idle;
+  uint8_t hyundai_lfa_down;
+  uint32_t hyundai_lfa_last_ts;
+  uint32_t hyundai_lfa_press_ts;
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
@@ -371,6 +380,9 @@ typedef struct {
   bool hyundai_fcev_gas_signal;
   bool hyundai_alt_limits_2;
   bool hyundai_legacy;
+  bool hyundai_k3_lfa;
+  bool hyundai_k3_mads_pause;
+  bool hyundai_k3_mads_disengage;
   bool hyundai_canfd_alt_buttons;
   bool hyundai_canfd_lka_steer_msg_alt;
 

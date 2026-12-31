@@ -1,3 +1,4 @@
+from opendbc.car.hyundai.k3 import supports_k3_lfa
 from openpilot.cereal import log
 
 from openpilot.system.ui.widgets.scroller import NavScroller
@@ -44,6 +45,33 @@ class DrivingLayoutMici(NavScroller):
       ("OpenpilotEnabledToggle", enable_openpilot),
     )
 
+    # An older, prebuilt params library will not know these keys.
+    self._k3_mads_brake: BigMultiParamToggle | None = None
+    all_keys = ui_state.params.all_keys()
+    if b"K3LfaEnabled" in all_keys:
+      def k3_visible():
+        return ui_state.CP is not None and supports_k3_lfa(ui_state.CP) and not ui_state.has_longitudinal_control
+
+      k3_lfa = BigParamControl("K3 MADS", "K3LfaEnabled", toggle_callback=restart_needed_callback,
+                               description="Experimental. Toggle steering independently with the LFA button.\n" +
+                                           "Steering stays available when cruise is off or canceled.\n" +
+                                           "Stopping at standstill disengages MADS.")
+      k3_lfa.set_visible(k3_visible)
+      k3_lfa.set_enabled(lambda: not ui_state.started)
+      self._scroller.add_widgets([k3_lfa])
+      self._refresh_toggles += (("K3LfaEnabled", k3_lfa),)
+
+      if b"K3MadsBrakeMode" in all_keys:
+        self._k3_mads_brake = BigMultiParamToggle("MADS brake mode", "K3MadsBrakeMode",
+                                                  ["remain active", "pause", "disengage"],
+                                                  toggle_callback=restart_needed_callback,
+                                                  description="Remain active keeps steering while braking.\n" +
+                                                              "Pause suspends steering on brake and resumes on release.\n" +
+                                                              "Disengage cancels MADS on brake.")
+        self._k3_mads_brake.set_visible(k3_visible)
+        self._k3_mads_brake.set_enabled(lambda: not ui_state.started)
+        self._scroller.add_widgets([self._k3_mads_brake])
+
     enable_openpilot.set_enabled(lambda: not ui_state.engaged)
     always_on_dm_toggle.set_enabled(not ui_state.params.get_bool("AlwaysOnDMLock"))
 
@@ -76,3 +104,7 @@ class DrivingLayoutMici(NavScroller):
     # Refresh toggles from params to mirror external changes
     for key, item in self._refresh_toggles:
       item.set_checked(ui_state.params.get_bool(key))
+    if self._k3_mads_brake is not None:
+      mode_idx = ui_state.params.get("K3MadsBrakeMode", return_default=True) or 0
+      if 0 <= mode_idx < len(self._k3_mads_brake._options):
+        self._k3_mads_brake.set_value(self._k3_mads_brake._options[mode_idx])

@@ -1,0 +1,65 @@
+from enum import IntEnum
+
+from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiSafetyFlags
+from opendbc.car.structs import CarParams
+
+Ecu = CarParams.Ecu
+
+
+class MadsBrakeMode(IntEnum):
+  REMAIN_ACTIVE = 0
+  PAUSE = 1
+  DISENGAGE = 2
+
+
+K3_MADS_SAFETY_PARAMS: dict[MadsBrakeMode, int] = {
+  MadsBrakeMode.REMAIN_ACTIVE: int(HyundaiSafetyFlags.K3_LFA),
+  MadsBrakeMode.PAUSE: int(HyundaiSafetyFlags.K3_LFA | HyundaiSafetyFlags.K3_MADS_PAUSE),
+  MadsBrakeMode.DISENGAGE: int(HyundaiSafetyFlags.K3_LFA | HyundaiSafetyFlags.K3_MADS_DISENGAGE),
+}
+K3_MADS_PARAM_TO_MODE: dict[int, MadsBrakeMode] = {param: mode for mode, param in K3_MADS_SAFETY_PARAMS.items()}
+
+# KIA_FORTE also covers cars with different switches, steering racks and cameras.
+K3_VN_FW = {
+  (Ecu.eps, 0x7d4): b'\xf1\x00BD  MDPS C 1.00 1.02 56310M6610\x00 4BPDC102',
+  (Ecu.fwdCamera, 0x7c4): b'\xf1\x00BDP LKAS AT KOR LHD 1.00 1.05 99211-M6500 744',
+  (Ecu.fwdRadar, 0x7d0): b'\xf1\x00BDPE_SCC F-CUPC     1.01 1.04 99110-M6500' + b'\x00' * 9,
+}
+
+
+def matches_k3_vn(fingerprint, car_fw) -> bool:
+  # Check bus and DLC, including the LFA button, selector, cruise and camera messages.
+  required = {0: {0x391: 8, 0x367: 8, 0x421: 8, 0x4f1: 4}, 2: {0x340: 8, 0x485: 4}}
+  for bus, frames in required.items():
+    if not isinstance(fingerprint[bus], dict) or not frames.items() <= fingerprint[bus].items():
+      return False
+  return matches_k3_vn_firmware(car_fw)
+
+
+def matches_k3_vn_firmware(car_fw) -> bool:
+  matches = {(fw.ecu.raw, fw.address, fw.fwVersion) for fw in car_fw
+             if fw.brand == "hyundai" and not fw.logging and fw.bus == 0 and fw.subAddress == 0 and (fw.ecu.raw, fw.address) in K3_VN_FW}
+  return matches == {(ecu, addr, version) for (ecu, addr), version in K3_VN_FW.items()}
+
+
+def k3_mads_safety_param(mode: int | MadsBrakeMode = MadsBrakeMode.REMAIN_ACTIVE) -> int:
+  return K3_MADS_SAFETY_PARAMS[MadsBrakeMode(mode)]
+
+
+def k3_mads_brake_mode(CP: CarParams) -> MadsBrakeMode:
+  if len(CP.safetyConfigs) == 1:
+    return K3_MADS_PARAM_TO_MODE.get(CP.safetyConfigs[0].safetyParam, MadsBrakeMode.DISENGAGE)
+  return MadsBrakeMode.DISENGAGE
+
+
+def supports_k3_lfa(CP: CarParams) -> bool:
+  return (CP.brand == "hyundai" and CP.carFingerprint == CAR.KIA_FORTE and bool(CP.flags & HyundaiFlags.K3_LFA_AVAILABLE)
+          and CP.fingerprintSource == CarParams.FingerprintSource.fw and not CP.fuzzyFingerprint
+          and CP.pcmCruise and not CP.openpilotLongitudinalControl and not CP.dashcamOnly and not CP.passive
+          and CP.alternativeExperience == 0 and len(CP.safetyConfigs) == 1
+          and CP.safetyConfigs[0].safetyModel == CarParams.SafetyModel.hyundai
+          and CP.safetyConfigs[0].safetyParam in (0, *K3_MADS_PARAM_TO_MODE))
+
+
+def is_k3_lfa(CP: CarParams) -> bool:
+  return supports_k3_lfa(CP) and CP.safetyConfigs[0].safetyParam in K3_MADS_PARAM_TO_MODE

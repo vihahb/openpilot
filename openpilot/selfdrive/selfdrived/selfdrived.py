@@ -7,6 +7,7 @@ import openpilot.cereal.messaging as messaging
 
 from openpilot.cereal import log
 from opendbc.car.structs import car
+from opendbc.car.hyundai.k3 import is_k3_lfa
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient
 
@@ -17,6 +18,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.k3_lfa import K3Lfa, LfaAction
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
@@ -61,6 +63,7 @@ class SelfdriveD:
       self.CP = CP
 
     self.car_events = CarEvents(self.CP)
+    self.k3_lfa = K3Lfa(self.CP) if is_k3_lfa(self.CP) else None
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -242,9 +245,16 @@ class SelfdriveD:
         set_offroad_alert("Offroad_DriverMonitoringUncertain", True)
         self.dm_uncertain_alerted = True
 
+    lfa = LfaAction.OFF
+    if self.k3_lfa is not None:
+      valid = self.sm.all_checks(['pandaStates']) and self.sm.frame - self.sm.recv_frame['pandaStates'] <= int(0.25 / DT_CTRL)
+      lfa = self.k3_lfa.update(CS, self.enabled, self.sm.frame, self.sm['pandaStates'], valid and CS is not self.CS_prev)
+      if not CS.canValid and lfa == LfaAction.CANCEL:
+        self.events.add(EventName.buttonCancel)
+
     # Add car events, ignore if CAN isn't valid
     if CS.canValid:
-      car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl']).to_msg()
+      car_events = self.car_events.update(CS, self.CS_prev, self.sm['carControl'], lfa).to_msg()
       self.events.add_from_msg(car_events)
 
       if self.CP.notCar:
@@ -254,8 +264,10 @@ class SelfdriveD:
           self.events.add(EventName.pcmEnable)
 
       # Disable on rising edge of accelerator or brake. Also disable on brake when speed > 0
-      if (CS.gasPressed and not self.CS_prev.gasPressed and self.disengage_on_accelerator) or \
-        (CS.brakePressed and (not self.CS_prev.brakePressed or not CS.standstill)) or \
+      k3_mads_keep = lfa in (LfaAction.ACTIVE, LfaAction.PAUSED)
+      k3_gas_manual = self.k3_lfa is not None and not CS.cruiseState.enabled
+      if (CS.gasPressed and not self.CS_prev.gasPressed and self.disengage_on_accelerator and not k3_gas_manual) or \
+        (CS.brakePressed and not k3_mads_keep and (not self.CS_prev.brakePressed or not CS.standstill)) or \
         (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
 
@@ -426,7 +438,8 @@ class SelfdriveD:
 
     if not REPLAY:
       # Check for mismatch between openpilot and car's PCM
-      cruise_mismatch = CS.cruiseState.enabled and (not self.enabled or not self.CP.pcmCruise)
+      cruise_mismatch = CS.cruiseState.enabled and (not self.enabled or not self.CP.pcmCruise) and \
+                        (self.k3_lfa is None or self.sm['driverMonitoringState'].noResponseForceDecel)
       self.cruise_mismatch_counter = self.cruise_mismatch_counter + 1 if cruise_mismatch else 0
       if self.cruise_mismatch_counter > int(6. / DT_CTRL):
         self.events.add(EventName.cruiseMismatch)
@@ -448,7 +461,8 @@ class SelfdriveD:
         self.events.add(EventName.steerSaturated)
 
     # Check for FCW
-    stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25
+    stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25 and \
+                            (self.k3_lfa is None or CS.cruiseState.enabled)
     model_fcw = self.sm['modelV2'].meta.hardBrakePredicted and not CS.brakePressed and not stock_long_is_braking
     planner_fcw = self.sm['longitudinalPlan'].fcw and self.enabled
     if (planner_fcw or model_fcw) and not self.CP.notCar:
@@ -511,11 +525,12 @@ class SelfdriveD:
     # we want to disengage openpilot. However the status from the panda goes through
     # another socket other than the CAN messages and one can arrive earlier than the other.
     # Therefore we allow a mismatch for two samples, then we trigger the disengagement.
-    if not self.enabled:
+    if not self.enabled or (self.k3_lfa is not None and self.k3_lfa.paused):
       self.mismatch_counter = 0
 
     # All pandas not in silent mode must have controlsAllowed when openpilot is enabled
-    if self.enabled and any(not ps.controlsAllowed for ps in self.sm['pandaStates']
+    if self.enabled and not (self.k3_lfa is not None and self.k3_lfa.paused) and any(
+           not ps.controlsAllowed for ps in self.sm['pandaStates']
            if ps.safetyModel not in IGNORED_SAFETY_MODES):
       self.mismatch_counter += 1
 

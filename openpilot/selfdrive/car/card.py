@@ -17,6 +17,7 @@ from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallabl
 from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
+from opendbc.car.hyundai.k3 import k3_mads_safety_param, supports_k3_lfa
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
@@ -117,6 +118,13 @@ class Car:
       safety_config = structs.CarParams.SafetyConfig()
       safety_config.safetyModel = structs.CarParams.SafetyModel.noOutput
       self.CP.safetyConfigs = [safety_config]
+    elif supports_k3_lfa(self.CP) and b"K3LfaEnabled" in self.params.all_keys() and self.params.get_bool("K3LfaEnabled"):
+      brake_mode = 0
+      if b"K3MadsBrakeMode" in self.params.all_keys():
+        saved_mode = self.params.get("K3MadsBrakeMode", return_default=True)
+        if saved_mode in (0, 1, 2):
+          brake_mode = saved_mode
+      self.CP.safetyConfigs[0].safetyParam = k3_mads_safety_param(brake_mode)
 
     if self.CP.secOcRequired:
       # Copy user key if available

@@ -1,0 +1,430 @@
+import unittest
+from collections import defaultdict
+
+from opendbc.car import gen_empty_fingerprint, structs
+from opendbc.car.hyundai.fingerprints import FW_VERSIONS
+from opendbc.car.hyundai.interface import CarInterface
+from opendbc.car.hyundai.k3 import (K3_VN_FW, MadsBrakeMode, is_k3_lfa, k3_mads_brake_mode,
+                                    k3_mads_safety_param, matches_k3_vn, supports_k3_lfa)
+from opendbc.car.hyundai.values import CAR, HyundaiSafetyFlags
+from openpilot.cereal import log
+from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.k3_lfa import K3Lfa, LfaAction, LfaSwitch
+from openpilot.selfdrive.selfdrived.state import State, StateMachine
+
+Event = log.OnroadEvent.EventName
+
+
+def get_k3():
+  fp = gen_empty_fingerprint()
+  fp[0] = {0x391: 8, 0x367: 8, 0x421: 8, 0x4f1: 4}
+  fp[2] = {0x340: 8, 0x485: 4}
+  fw = [structs.CarParams.CarFw(brand='hyundai', ecu=ecu, address=addr, fwVersion=version) for (ecu, addr), version in K3_VN_FW.items()]
+  cp = CarInterface.get_params(CAR.KIA_FORTE, fp, fw, False, True, False)
+  cp.carFw = fw
+  cp.fingerprintSource = 'fw'
+  return cp, fp, fw
+
+
+class TestK3Identity(unittest.TestCase):
+  def test_exact_match_only(self):
+    cp, fp, fw = get_k3()
+    self.assertTrue(supports_k3_lfa(cp))
+    self.assertFalse(is_k3_lfa(cp))
+    for (ecu, addr), version in K3_VN_FW.items():
+      self.assertIn(version, FW_VERSIONS[CAR.KIA_FORTE][(ecu, addr, None)])
+    for i, entry in enumerate(fw):
+      self.assertFalse(matches_k3_vn(fp, fw[:i] + fw[i + 1:]))
+      entry.bus = 1
+      self.assertFalse(matches_k3_vn(fp, fw))
+      entry.bus = 0
+      original = entry.fwVersion
+      entry.fwVersion = original + b'X'
+      self.assertFalse(matches_k3_vn(fp, fw))
+      entry.fwVersion = original
+    for bus in (0, 2):
+      for addr, size in list(fp[bus].items()):
+        fp[bus][addr] = size - 1
+        self.assertFalse(matches_k3_vn(fp, fw))
+        fp[bus][addr] = size
+
+  def test_config_and_brake_modes(self):
+    cp, _, _ = get_k3()
+    for mode in MadsBrakeMode:
+      cp.safetyConfigs[0].safetyParam = k3_mads_safety_param(mode)
+      self.assertTrue(is_k3_lfa(cp.as_reader()))
+      self.assertEqual(k3_mads_brake_mode(cp.as_reader()), mode)
+    cp.safetyConfigs[0].safetyParam = (HyundaiSafetyFlags.K3_LFA | HyundaiSafetyFlags.K3_MADS_PAUSE | HyundaiSafetyFlags.K3_MADS_DISENGAGE).value
+    self.assertFalse(is_k3_lfa(cp.as_reader()))
+
+    cp.safetyConfigs[0].safetyParam = k3_mads_safety_param(MadsBrakeMode.REMAIN_ACTIVE)
+    for name, value in (('fingerprintSource', 'fixed'), ('fingerprintSource', 'can'), ('passive', True), ('dashcamOnly', True),
+                        ('fuzzyFingerprint', True), ('carFingerprint', 'KIA_K5_2021'), ('flags', 0), ('alternativeExperience', 1),
+                        ('openpilotLongitudinalControl', True), ('pcmCruise', False)):
+      clone = cp.as_reader().as_builder()
+      setattr(clone, name, value)
+      self.assertFalse(is_k3_lfa(clone), name)
+    cp.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.LONG.value
+    self.assertFalse(is_k3_lfa(cp))
+
+  def test_controller_only_outputs_steering_and_icon(self):
+    cp, _, _ = get_k3()
+    ci = CarInterface(cp)
+    cp.safetyConfigs[0].safetyParam = k3_mads_safety_param(MadsBrakeMode.REMAIN_ACTIVE)  # card sets this after CI creation
+    ci.CS.lkas11 = defaultdict(int)
+    ci.CS.clu11 = defaultdict(int)
+    cc = structs.CarControl(enabled=True, latActive=True)
+    cc.actuators.torque = 0.1
+    cc.cruiseControl.resume = True
+    addresses = set()
+    for i in range(60):
+      cc.cruiseControl.cancel = i > 30
+      _, messages = ci.apply(cc.as_reader(), i * 10_000_000)
+      addresses.update(addr for addr, _, _ in messages)
+    self.assertEqual(addresses, {0x340, 0x485})
+    self.assertFalse(cc.longActive)
+
+
+class TestK3Lfa(unittest.TestCase):
+  def setUp(self):
+    self.configure_mode(MadsBrakeMode.REMAIN_ACTIVE)
+
+  def configure_mode(self, mode: MadsBrakeMode):
+    self.cp, _, _ = get_k3()
+    param = k3_mads_safety_param(mode)
+    self.cp.safetyConfigs[0].safetyParam = param
+    self.panda = log.PandaState.new_message(safetyModel='hyundai', safetyParam=param)
+    self.cs = structs.CarState(gearShifter='drive', canValid=True, vEgo=12.)
+    self.prev = structs.CarState()
+    self.cc = structs.CarControl()
+    self.events = CarEvents(self.cp)
+    self.lfa = K3Lfa(self.cp)
+    self.sm = StateMachine()
+    self.enabled = False
+    self.last_action = LfaAction.OFF
+
+  def step(self, frame, press=None, valid=True, extra=None, buttons=None):
+    if buttons is not None:
+      self.cs.buttonEvents = buttons
+    else:
+      self.cs.buttonEvents = [] if press is None else [{'type': 'lkas', 'pressed': press}]
+    self.last_action = self.lfa.update(self.cs, self.enabled, frame, [self.panda], valid)
+    events = self.events.update(self.cs, self.prev, self.cc, self.last_action)
+    if self.cs.brakePressed and self.last_action not in (LfaAction.ACTIVE, LfaAction.PAUSED) and (
+        not self.prev.brakePressed or not self.cs.standstill):
+      events.add(Event.pedalPressed)
+    if extra is not None:
+      events.add(extra)
+    self.enabled, active = self.sm.update(events)
+    mads_paused = self.lfa.brake_mode == MadsBrakeMode.PAUSE and self.cs.brakePressed
+    self.cc.enabled = self.enabled
+    self.cc.latActive = active and not mads_paused and not self.cs.standstill
+    self.prev = self.cs.as_reader().as_builder()
+    return events.names
+
+  def engage(self):
+    self.step(0, True)
+    self.step(12, False)
+    self.assertFalse(self.enabled)
+    self.panda.controlsAllowed = True
+    self.assertIn(Event.buttonEnable, self.step(21))
+    self.assertTrue(self.cc.latActive)
+    self.assertFalse(self.cs.cruiseState.enabled)
+
+  def test_button_without_cruise(self):
+    self.cs.gasPressed = True
+    self.engage()
+    names = self.step(22)
+    self.assertTrue(self.enabled)
+    for event in (Event.pcmEnable, Event.pcmDisable, Event.buttonEnable, Event.wrongCarMode, Event.gasPressedOverride):
+      self.assertNotIn(event, names)
+    self.assertIn(Event.buttonCancel, self.step(23, True))
+    self.assertFalse(self.enabled)
+    self.panda.controlsAllowed = False
+    self.step(34, False)
+    self.assertFalse(self.enabled)
+
+  def test_three_mads_brake_modes(self):
+    # 1) Remain Active: steering stays active across braking; 2nd LFA tap or standstill cancels
+    self.configure_mode(MadsBrakeMode.REMAIN_ACTIVE)
+    self.engage()
+    self.cs.brakePressed = True
+    names = self.step(22)
+    self.assertNotIn(Event.pedalPressed, names)
+    self.assertEqual(self.sm.state, State.enabled)
+    self.assertTrue(self.enabled and self.cc.latActive)
+    self.cs.brakePressed = False
+    self.step(23)
+    self.assertTrue(self.enabled and self.cc.latActive)
+
+    # 2) Pause: braking silently overrides/suspends steering (latActive=False) and resumes on brake release
+    self.configure_mode(MadsBrakeMode.PAUSE)
+    self.engage()
+    self.cs.brakePressed = True
+    self.panda.controlsAllowed = False  # Panda drops controlsAllowed while paused on brake
+    for f in range(22, 40):
+      names = self.step(f)
+      self.assertEqual(self.last_action, LfaAction.PAUSED)
+      self.assertIn(Event.steerOverride, names)
+      self.assertNotIn(Event.pedalPressed, names)
+      self.assertEqual(self.sm.state, State.overriding)
+      self.assertTrue(self.enabled and self.lfa.paused)
+      self.assertFalse(self.cc.latActive)
+    # Release brake: allow 10 Hz Panda report lag up to 0.25s, then confirm active
+    self.cs.brakePressed = False
+    self.step(40)
+    self.assertEqual(self.sm.state, State.enabled)
+    self.assertTrue(self.enabled and self.cc.latActive)
+    self.panda.controlsAllowed = True
+    self.step(45)
+    self.assertFalse(self.lfa.paused)
+    self.assertTrue(self.enabled and self.cc.latActive)
+
+    # Pause timeout if Panda does not re-allow controls within 0.25s after brake release
+    self.cs.brakePressed = True
+    self.panda.controlsAllowed = False
+    self.step(50)
+    self.cs.brakePressed = False
+    self.step(51)
+    self.assertTrue(self.enabled)
+    self.step(78)  # > 0.25s without controlsAllowed
+    self.assertFalse(self.enabled)
+
+    # 3) Disengage: braking immediately disengages MADS and releasing brake never resumes
+    self.configure_mode(MadsBrakeMode.DISENGAGE)
+    self.engage()
+    self.cs.brakePressed = True
+    self.panda.controlsAllowed = False
+    names = self.step(22)
+    self.assertIn(Event.buttonCancel, names)
+    self.assertFalse(self.enabled)
+    self.assertFalse(self.cc.latActive)
+    self.cs.brakePressed = False
+    self.step(25)
+    self.assertFalse(self.enabled)
+
+  def test_scc_engage_cancel_and_independent_lfa_toggle(self):
+    # Direct SCC engagement without prior LFA tap latches MADS, and canceling SCC keeps MADS active
+    self.configure_mode(MadsBrakeMode.REMAIN_ACTIVE)
+    self.cs.cruiseState.available = self.cs.cruiseState.enabled = True
+    self.cs.blockPcmEnable = False
+    self.step(10)  # waiting for 10 Hz Panda controlsAllowed
+    self.assertFalse(self.enabled)
+    self.panda.controlsAllowed = True
+    self.assertIn(Event.buttonEnable, self.step(15))
+    self.assertTrue(self.enabled and self.cc.latActive)
+
+    # Pressing Cruise CANCEL button and turning SCC off leaves MADS steering active
+    self.step(20, buttons=[{'type': 'cancel', 'pressed': True}])
+    self.assertTrue(self.enabled and self.cc.latActive)
+    self.cs.cruiseState.enabled = False
+    names = self.step(21)
+    self.assertNotIn(Event.pcmDisable, names)
+    self.assertTrue(self.enabled and self.cc.latActive)
+
+    # Turning SCC back ON while MADS is already active stays seamless
+    self.cs.cruiseState.enabled = True
+    self.step(30)
+    self.assertTrue(self.enabled and self.cc.latActive)
+
+    # Pressing LFA while SCC is ON toggles MADS steering OFF; tapping LFA again turns MADS back ON
+    self.assertIn(Event.buttonCancel, self.step(35, True))
+    self.assertFalse(self.enabled)
+    self.assertFalse(self.cc.latActive)
+    self.panda.controlsAllowed = False
+    self.step(40, False)
+    self.assertFalse(self.enabled)
+
+    self.step(50, True)
+    self.step(60, False)
+    self.panda.controlsAllowed = True
+    self.assertIn(Event.buttonEnable, self.step(65))
+    self.assertTrue(self.enabled and self.cc.latActive)
+
+  def test_uncommanded_scc_transfer_cancels_mads(self):
+    self.configure_mode(MadsBrakeMode.REMAIN_ACTIVE)
+    self.engage()
+    self.cs.cruiseState.enabled = self.cs.cruiseState.available = True
+    self.cs.blockPcmEnable = True  # no recent user cruise button press
+    self.panda.controlsAllowed = False
+    self.step(22)
+    self.assertFalse(self.enabled)
+    self.cs.cruiseState.enabled = False
+    self.step(23)
+    self.assertFalse(self.enabled)
+
+  def test_driver_steering_override_and_release(self):
+    self.engage()
+    self.cs.steeringPressed = True
+    for frame in range(22, 37):
+      self.assertIn(Event.steerOverride, self.step(frame))
+      self.assertEqual(self.sm.state, State.overriding)
+      self.assertTrue(self.lfa.active and self.cc.latActive)
+      self.assertFalse(self.cc.longActive)
+    self.cs.steeringPressed = False
+    names = self.step(37)
+    self.assertNotIn(Event.steerOverride, names)
+    self.assertNotIn(Event.buttonEnable, names)
+    self.assertEqual(self.sm.state, State.enabled)
+    self.assertTrue(self.lfa.active and self.cc.latActive)
+
+  def test_opposing_steering_input_limits_controller_in_both_directions(self):
+    self.engage()
+    self.frame = 22
+    for sign in (-1, 1):
+      with self.subTest(sign=sign):
+        self.check_opposing_torque(sign)
+
+  def check_opposing_torque(self, sign):
+    ci = CarInterface(self.cp)
+    ci.CS.lkas11 = defaultdict(int)
+    ci.CS.clu11 = defaultdict(int)
+    ci.CS.out = self.cs
+    self.cc.actuators.torque = 0.5 * sign
+
+    # Hold the demand constant. Override alone does not guarantee zero torque.
+    def response(hand_torque, count):
+      self.cs.steeringTorque = -sign * hand_torque
+      result = []
+      for _ in range(count):
+        self.cs.steeringPressed = ci.CS.update_steering_pressed(hand_torque > ci.CC.params.STEER_THRESHOLD, 5)
+        self.step(self.frame)
+        output, _ = ci.apply(self.cc.as_reader(), self.frame * 10_000_000)
+        result.append(sign * output.torqueOutputCan)
+        self.frame += 1
+      return result
+
+    baseline = response(0, 50)[-1]
+    limited = response(160, 30)
+    self.assertEqual(self.sm.state, State.overriding)
+    self.assertGreater(limited[-1], 0)
+    self.assertLess(limited[-1], baseline)
+    self.assertEqual(response(200, 30)[-1], 0)
+    self.assertTrue(self.lfa.active)
+    recovery = response(0, 50)
+    self.assertEqual(self.sm.state, State.enabled)
+    self.assertGreater(recovery[-1], 0)
+    self.assertLessEqual(recovery[0], ci.CC.params.STEER_DELTA_UP)
+
+  def test_cancel_during_override_does_not_rearm(self):
+    for reason in ('button', 'brake', 'steeringDisengage', 'permission'):
+      with self.subTest(reason=reason):
+        self.configure_mode(MadsBrakeMode.DISENGAGE if reason == 'brake' else MadsBrakeMode.REMAIN_ACTIVE)
+        self.engage()
+        self.cs.steeringPressed = True
+        self.step(22)
+        self.assertEqual(self.sm.state, State.overriding)
+        self.cs.brakePressed = reason == 'brake'
+        self.cs.steeringDisengage = reason == 'steeringDisengage'
+        self.panda.controlsAllowed = reason != 'permission'
+        self.step(23, True if reason == 'button' else None)
+        self.assertEqual(self.sm.state, State.disabled)
+        self.assertFalse(self.cc.latActive)
+        self.assertFalse(self.lfa.switch.requested)
+        self.cs.steeringPressed = self.cs.steeringDisengage = self.cs.brakePressed = False
+        self.panda.controlsAllowed = False
+        self.step(35, False if reason == 'button' else None)
+        self.assertFalse(self.enabled)
+
+  def test_request_and_permission_are_separate(self):
+    switch = LfaSwitch(MadsBrakeMode.REMAIN_ACTIVE)
+    for frame, pressed, brake, expected in ((0, True, False, False), (10, False, False, True), (20, None, True, True),
+                                             (30, None, False, True), (40, True, False, False), (50, False, False, False)):
+      self.cs.brakePressed = brake
+      self.cs.buttonEvents = [] if pressed is None else [{'type': 'lkas', 'pressed': pressed}]
+      self.assertEqual(switch.update(self.cs, frame), expected)
+    # Without Panda permission in Disengage mode, braking ends controls permanently
+    self.configure_mode(MadsBrakeMode.DISENGAGE)
+    self.engage()
+    self.cs.brakePressed = True
+    self.panda.controlsAllowed = False
+    self.step(22)
+    self.assertFalse(self.enabled)
+    self.cs.brakePressed = False
+    self.step(23)
+    self.assertFalse(self.enabled)
+
+  def test_recorded_lateral_flag_is_never_live_permission(self):
+    self.panda.controlsAllowedRESERVED1 = True
+    self.step(0, True)
+    self.step(10, False)
+    self.step(40)
+    self.assertFalse(self.enabled)
+    self.assertFalse(self.lfa.switch.requested)
+    self.configure_mode(MadsBrakeMode.DISENGAGE)
+    self.engage()
+    self.panda.controlsAllowedRESERVED1 = True
+    self.cs.brakePressed = True
+    self.panda.controlsAllowed = False
+    self.step(22)
+    self.assertFalse(self.enabled)
+    self.assertFalse(self.cc.latActive)
+    self.cs.brakePressed = False
+    self.step(23)
+    self.assertFalse(self.enabled)
+
+  def test_can2_fault_prevents_entry_and_recovery_needs_fresh_press(self):
+    self.panda.faultStatus = 'faultTemp'
+    self.panda.faults = ['interruptRateCan2']
+    self.step(0, True)
+    self.step(10, False)
+    self.panda.controlsAllowed = True
+    self.step(15)
+    self.assertFalse(self.enabled)
+    self.panda.faultStatus = 'none'
+    self.panda.faults = []
+    self.step(20)
+    self.assertFalse(self.enabled)
+    self.panda.controlsAllowed = False
+    self.step(25)
+    self.assertFalse(self.enabled)
+
+  def test_invalid_requests(self):
+    for press, release, ack in ((False, 12, 13), (True, 1, 2), (True, 51, 52), (True, 10, 36)):
+      self.setUp()
+      self.step(0, press)
+      self.step(release, False)
+      self.panda.controlsAllowed = True
+      self.step(ack)
+      self.assertFalse(self.enabled)
+
+  def test_panda_must_agree(self):
+    for attr, value in (('controlsAllowed', False), ('safetyParam', 0), ('safetyModel', 'noOutput'), ('alternativeExperience', 1),
+                        ('heartbeatLost', True), ('safetyRxChecksInvalid', True), ('faults', ['relayMalfunction']), ('faultStatus', 'faultTemp')):
+      self.setUp()
+      self.engage()
+      setattr(self.panda, attr, value)
+      self.step(22)
+      self.assertFalse(self.enabled, attr)
+    self.setUp()
+    self.engage()
+    self.step(22, valid=False)
+    self.assertFalse(self.enabled)
+
+  def test_vehicle_inhibits_and_standstill_disengage(self):
+    for mode in MadsBrakeMode:
+      for field, value in (('canValid', False), ('canTimeout', True), ('steeringDisengage', True), ('gearShifter', 'reverse'),
+                           ('parkingBrake', True), ('steerFaultTemporary', True), ('standstill', True), ('stockAeb', True)):
+        self.configure_mode(mode)
+        self.engage()
+        if mode == MadsBrakeMode.PAUSE and field == 'standstill':
+          self.cs.brakePressed = True
+          self.panda.controlsAllowed = False
+          self.step(22)
+          self.assertTrue(self.enabled)
+        setattr(self.cs, field, value)
+        self.step(23)
+        self.assertFalse(self.enabled, (mode, field))
+
+  def test_no_retry_after_failed_entry_or_disable(self):
+    self.step(0, True)
+    self.panda.controlsAllowed = True
+    self.step(12, False, extra=Event.tooDistracted)
+    self.assertFalse(self.enabled)
+    self.step(13)
+    self.assertFalse(self.enabled)
+    self.setUp()
+    self.engage()
+    self.step(22, extra=Event.controlsMismatch)
+    self.step(23)
+    self.assertFalse(self.enabled)

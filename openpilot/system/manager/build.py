@@ -9,7 +9,8 @@ from openpilot.common.spinner import Spinner
 from openpilot.common.text_window import TextWindow
 from openpilot.common.hardware import HARDWARE, AGNOS
 
-def build() -> None:
+def build(targets: list[str] | None = None) -> None:
+  extra_args = targets or []
   spinner = Spinner()
   spinner.update_progress(0, 100)
 
@@ -21,7 +22,7 @@ def build() -> None:
   compile_output: list[bytes] = []
   for parallelism in ([], ["-j4"], ["-j1"]):
     compile_output.clear()
-    with subprocess.Popen(["scons", *parallelism], cwd=BASEDIR, env={**os.environ, "PWD": BASEDIR}, stderr=subprocess.PIPE) as scons:
+    with subprocess.Popen(["scons", *parallelism, *extra_args], cwd=BASEDIR, env={**os.environ, "PWD": BASEDIR}, stderr=subprocess.PIPE) as scons:
       assert scons.stderr is not None
 
       # Read progress from stderr and update spinner
@@ -65,4 +66,4 @@ def build() -> None:
     sys.exit(1)
 
 if __name__ == "__main__":
-  build()
+  build(sys.argv[1:])

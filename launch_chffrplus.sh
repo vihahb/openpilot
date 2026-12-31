@@ -89,6 +89,11 @@ function launch {
   cd openpilot/system/manager
   if [ ! -f "$DIR/prebuilt" ]; then
     ./build.py
+  elif [ -f /AGNOS ]; then
+    K3_STAMP="$(sha256sum "$DIR/openpilot/common/params_keys.h" "$DIR"/opendbc_repo/opendbc/safety/*.h "$DIR"/opendbc_repo/opendbc/safety/modes/*.h | sha256sum | cut -d' ' -f1)"
+    if [ "$(cat "$DIR/.k3_build_stamp" 2>/dev/null)" != "$K3_STAMP" ]; then
+      ./build.py -u openpilot/common/libparams_c.so panda/ && echo "$K3_STAMP" > "$DIR/.k3_build_stamp"
+    fi
   fi
   ./manager.py
 
