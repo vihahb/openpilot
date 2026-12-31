@@ -520,9 +520,21 @@ class TestK3CurveMargin(unittest.TestCase):
     self.assertLess(adj, 0.008)
     self.assertGreater(guard.trim, 0.0)
 
-    # Confidence dip fades trim smoothly rather than jumping abruptly in one frame
+    # Moderate-speed (20 km/h) faded-paint road (prob=0.55) scales margin smoothly, while intersection (prob=0.20) stays untouched
+    faded_road = K3CurveMargin()
+    intersection = K3CurveMargin()
+    low_speed = 20.0 / 3.6
+    for _ in range(40):
+      c_faded = faded_road.update(CurveMarginMode.STRONG, True, low_speed, 0.010, -2.0, 1.2, 0.55, False)
+      c_inter = intersection.update(CurveMarginMode.STRONG, True, low_speed, 0.010, -2.0, 1.2, 0.20, False)
+    self.assertLess(c_faded, 0.010)
+    self.assertGreater(faded_road.trim, 0.0)
+    self.assertEqual(c_inter, 0.010)
+    self.assertEqual(intersection.trim, 0.0)
+
+    # Confidence drop below 0.42 fades trim smoothly rather than jumping abruptly in one frame
     prev_trim = guard.trim
-    model.laneLineProbs = [0.0, 0.50, 0.95, 0.0]
+    model.laneLineProbs = [0.0, 0.30, 0.95, 0.0]
     faded = guard.update_from_model(CurveMarginMode.NORMAL, True, cs, model, 0.008)
     self.assertLess(faded, 0.008)
     self.assertLess(guard.trim, prev_trim)
@@ -604,7 +616,7 @@ class TestK3LiveDiagAndUpload(unittest.TestCase):
       model.laneLines[2].y = [1.45]
       model.laneLineProbs = [0.0, 0.95, 0.95, 0.0]
       for _ in range(105):
-        curve_tracker.record(CurveMarginMode.NORMAL, True, cs, model, -0.006, -0.0054, -0.0053, 0.08, -0.25, False)
+        curve_tracker.record(CurveMarginMode.NORMAL, True, cs, model, 0.006, 0.0054, 0.0053, 0.08, -0.25, False)
       writer.flush(timeout=1.0)
 
       params = DummyParams()

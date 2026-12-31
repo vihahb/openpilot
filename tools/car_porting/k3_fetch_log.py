@@ -105,8 +105,9 @@ def summarize_bundle(bundle: dict) -> dict:
     for e in mads_events if e.get("lfa") in ("REFUSE", "ENGAGE", "CANCEL")
   ]
 
-  left_gaps = [e["inside_gap_m"] for e in curve_events if e.get("raw_curv", 0) > 0.0015 and e.get("inside_gap_m", 0) > 0]
-  right_gaps = [e["inside_gap_m"] for e in curve_events if e.get("raw_curv", 0) < -0.0015 and e.get("inside_gap_m", 0) > 0]
+  # In openpilot controls, +curvature is a right turn and -curvature is a left turn
+  right_gaps = [e["inside_gap_m"] for e in curve_events if e.get("raw_curv", 0) > 0.0015 and e.get("inside_gap_m", 0) > 0]
+  left_gaps = [e["inside_gap_m"] for e in curve_events if e.get("raw_curv", 0) < -0.0015 and e.get("inside_gap_m", 0) > 0]
 
   def gap_stats(vals: list[float]) -> dict | None:
     if not vals:

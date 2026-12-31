@@ -198,7 +198,7 @@ class K3CurveDiagTracker:
     if not mode_changed and not (curving and due):
       return
 
-    left_y = right_y = lane_w = inside_gap = prob = 0.0
+    left_y = right_y = lane_w = inside_gap = inside_shift = prob = 0.0
     try:
       if len(model_v2.laneLines) >= 3 and len(model_v2.laneLineProbs) >= 3:
         ly = float(model_v2.laneLines[1].y[0]) if len(model_v2.laneLines[1].y) else 0.0
@@ -208,9 +208,11 @@ class K3CurveDiagTracker:
           left_y, right_y, prob = ly, ry, p
           lane_w = max(0.0, right_y - left_y)
           if raw_curv > 1e-5:
-            inside_gap = abs(left_y)  # openpilot +curvature = left turn -> left line is inside
+            inside_gap = abs(right_y)  # +curvature = right turn -> right line (+y) is inside
+            inside_shift = -(left_y + right_y) / 2.0
           elif raw_curv < -1e-5:
-            inside_gap = abs(right_y)  # -curvature = right turn -> right line is inside
+            inside_gap = abs(left_y)  # -curvature = left turn -> left line (-y) is inside
+            inside_shift = (left_y + right_y) / 2.0
     except Exception:
       pass
 
@@ -229,6 +231,7 @@ class K3CurveDiagTracker:
       right_y=round(right_y, 3),
       lane_w=round(lane_w, 3),
       inside_gap_m=round(inside_gap, 3),
+      inside_shift_m=round(inside_shift, 3),
       prob=round(prob, 2),
       torque=round(float(torque), 3),
       angle_deg=round(float(CS.steeringAngleDeg), 2),

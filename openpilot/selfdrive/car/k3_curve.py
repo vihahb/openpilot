@@ -65,8 +65,8 @@ class K3CurveMargin:
 
     abs_curv = abs(curvature)
     lane_width = right_y - left_y
-    qualified = (7.0 <= speed <= 28.0 and 0.0008 < abs_curv < 0.04 and 0.70 <= confidence <= 1.0
-                 and left_y < -0.5 and right_y > 0.5 and 2.5 <= lane_width <= 4.2)
+    qualified = (5.0 <= speed <= 28.0 and 0.0008 < abs_curv < 0.04 and 0.42 <= confidence <= 1.0
+                 and left_y < -0.5 and right_y > 0.5 and 2.45 <= lane_width <= 4.3)
 
     if not qualified:
       self.history.clear()
@@ -79,6 +79,7 @@ class K3CurveMargin:
 
     abs_accel = abs_curv * (speed ** 2)
     self.history.append(abs_accel)
+    conf_weight = min(1.0, (confidence - 0.42) / 0.28)
 
     # Positive inside_offset means the car sits closer to the inside lane line of the bend.
     inside_offset = -sign * (left_y + right_y) / 2.0
@@ -86,10 +87,10 @@ class K3CurveMargin:
     eff_deadband = max(0.01, preset.deadband_m - narrow_bonus)
 
     error = max(0.0, inside_offset - eff_deadband)
-    target = min(preset.max_accel_corr, preset.gain * error)
+    target = min(preset.max_accel_corr, preset.gain * error) * conf_weight
     self.trim += float(np.clip(target - self.trim, -0.35 * DT_CTRL, preset.slew_up * DT_CTRL))
 
-    ripple = preset.ripple_weight * max(0.0, abs_accel - sum(self.history) / len(self.history))
+    ripple = conf_weight * preset.ripple_weight * max(0.0, abs_accel - sum(self.history) / len(self.history))
     blend = min(1.0, max(0.0, (inside_offset + 0.08) / 0.14))
     correction = float(np.clip(blend * (self.trim + ripple), 0.0, min(preset.max_accel_corr, preset.max_ratio * abs_accel)))
     return curvature - sign * (correction / (speed ** 2))
