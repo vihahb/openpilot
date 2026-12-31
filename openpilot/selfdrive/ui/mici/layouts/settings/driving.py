@@ -1,4 +1,4 @@
-from opendbc.car.hyundai.k3 import supports_k3_lfa
+from opendbc.car.hyundai.k3 import is_k3_vn, supports_k3_lfa
 from openpilot.cereal import log
 
 from openpilot.system.ui.widgets.scroller import NavScroller
@@ -47,7 +47,21 @@ class DrivingLayoutMici(NavScroller):
 
     # An older, prebuilt params library will not know these keys.
     self._k3_mads_brake: BigMultiParamToggle | None = None
+    self._k3_curve_margin: BigMultiParamToggle | None = None
     all_keys = ui_state.params.all_keys()
+    if b"K3CurveMarginMode" in all_keys:
+      curve_options = ["off", "normal", "strong"]
+      self._k3_curve_margin = BigMultiParamToggle("K3 curve margin", "K3CurveMarginMode",
+                                                  curve_options,
+                                                  description="Live tuning (no restart needed).\n" +
+                                                              "Reduces inside lane-line hugging on both left and right curves.\n" +
+                                                              "Normal is recommended; Strong adds extra margin on narrow lanes.")
+      init_curve = ui_state.params.get("K3CurveMarginMode", return_default=True)
+      if init_curve in (0, 1, 2):
+        self._k3_curve_margin.set_value(curve_options[init_curve])
+      self._k3_curve_margin.set_visible(lambda: ui_state.CP is not None and is_k3_vn(ui_state.CP))
+      self._scroller.add_widgets([self._k3_curve_margin])
+
     if b"K3LfaEnabled" in all_keys:
       def k3_visible():
         return ui_state.CP is not None and supports_k3_lfa(ui_state.CP) and not ui_state.has_longitudinal_control
@@ -118,3 +132,9 @@ class DrivingLayoutMici(NavScroller):
       mode_idx = ui_state.params.get("K3MadsBrakeMode", return_default=True) or 0
       if 0 <= mode_idx < len(self._k3_mads_brake._options):
         self._k3_mads_brake.set_value(self._k3_mads_brake._options[mode_idx])
+    if self._k3_curve_margin is not None:
+      curve_idx = ui_state.params.get("K3CurveMarginMode", return_default=True)
+      if curve_idx is None:
+        curve_idx = 1
+      if 0 <= curve_idx < len(self._k3_curve_margin._options):
+        self._k3_curve_margin.set_value(self._k3_curve_margin._options[curve_idx])

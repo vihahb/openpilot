@@ -12,6 +12,12 @@ class MadsBrakeMode(IntEnum):
   DISENGAGE = 2
 
 
+class CurveMarginMode(IntEnum):
+  OFF = 0
+  NORMAL = 1
+  STRONG = 2
+
+
 K3_MADS_SAFETY_PARAMS: dict[MadsBrakeMode, int] = {
   MadsBrakeMode.REMAIN_ACTIVE: int(HyundaiSafetyFlags.K3_LFA),
   MadsBrakeMode.PAUSE: int(HyundaiSafetyFlags.K3_LFA | HyundaiSafetyFlags.K3_MADS_PAUSE),
@@ -52,9 +58,13 @@ def k3_mads_brake_mode(CP: CarParams) -> MadsBrakeMode:
   return MadsBrakeMode.DISENGAGE
 
 
-def supports_k3_lfa(CP: CarParams) -> bool:
+def is_k3_vn(CP: CarParams) -> bool:
   return (CP.brand == "hyundai" and CP.carFingerprint == CAR.KIA_FORTE and bool(CP.flags & HyundaiFlags.K3_LFA_AVAILABLE)
-          and CP.fingerprintSource == CarParams.FingerprintSource.fw and not CP.fuzzyFingerprint
+          and CP.fingerprintSource == CarParams.FingerprintSource.fw and not CP.fuzzyFingerprint)
+
+
+def supports_k3_lfa(CP: CarParams) -> bool:
+  return (is_k3_vn(CP)
           and CP.pcmCruise and not CP.openpilotLongitudinalControl and not CP.dashcamOnly and not CP.passive
           and CP.alternativeExperience == 0 and len(CP.safetyConfigs) == 1
           and CP.safetyConfigs[0].safetyModel == CarParams.SafetyModel.hyundai

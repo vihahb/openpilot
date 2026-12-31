@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import math
+import threading
+import time
 from numbers import Number
 
 from openpilot.cereal import log
@@ -7,12 +9,13 @@ from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
-from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority, Ratekeeper
+from openpilot.common.realtime import config_realtime_process, drop_realtime, DT_CTRL, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.hyundai.k3 import MadsBrakeMode, is_k3_lfa, k3_mads_brake_mode
+from opendbc.car.hyundai.k3 import CurveMarginMode, MadsBrakeMode, is_k3_lfa, is_k3_vn, k3_mads_brake_mode
 from opendbc.car.vehicle_model import VehicleModel
+from openpilot.selfdrive.car.k3_curve import K3CurveMargin
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -38,8 +41,12 @@ class Controls:
     cloudlog.info("controlsd got CarParams")
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP)
+    self.k3_vn = is_k3_vn(self.CP)
     self.k3_lfa = is_k3_lfa(self.CP)
     self.k3_mads_pause = self.k3_lfa and k3_mads_brake_mode(self.CP) == MadsBrakeMode.PAUSE
+    self.k3_curve_margin = K3CurveMargin() if self.k3_vn else None
+    self.k3_curve_mode = CurveMarginMode.NORMAL
+    self._has_curve_param = self.k3_vn and b"K3CurveMarginMode" in self.params.all_keys()
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
@@ -129,6 +136,10 @@ class Controls:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
+      if self.k3_curve_margin is not None:
+        new_desired_curvature = self.k3_curve_margin.update_from_model(
+          self.k3_curve_mode, CC.latActive, CS, model_v2, new_desired_curvature
+        )
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
     lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 
@@ -233,13 +244,31 @@ class Controls:
     cc_send.carControl = CC
     self.pm.send('carControl', cc_send)
 
+  def _params_thread(self, evt: threading.Event):
+    drop_realtime()
+    while not evt.is_set():
+      if self._has_curve_param:
+        raw = self.params.get("K3CurveMarginMode", return_default=True)
+        if raw in (0, 1, 2):
+          self.k3_curve_mode = CurveMarginMode(raw)
+      time.sleep(0.2)
+
   def run(self):
+    evt = threading.Event()
+    thread = threading.Thread(target=self._params_thread, args=(evt,), daemon=True) if self._has_curve_param else None
+    if thread is not None:
+      thread.start()
     rk = Ratekeeper(100, print_delay_threshold=None)
-    while True:
-      self.update()
-      CC, lac_log = self.state_control()
-      self.publish(CC, lac_log)
-      rk.monitor_time()
+    try:
+      while True:
+        self.update()
+        CC, lac_log = self.state_control()
+        self.publish(CC, lac_log)
+        rk.monitor_time()
+    finally:
+      evt.set()
+      if thread is not None:
+        thread.join(timeout=0.5)
 
 
 def main():

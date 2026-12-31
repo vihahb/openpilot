@@ -4,11 +4,12 @@ from collections import defaultdict
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.hyundai.fingerprints import FW_VERSIONS
 from opendbc.car.hyundai.interface import CarInterface
-from opendbc.car.hyundai.k3 import (K3_VN_FW, MadsBrakeMode, is_k3_lfa, k3_mads_brake_mode,
-                                    k3_mads_safety_param, matches_k3_vn, supports_k3_lfa)
+from opendbc.car.hyundai.k3 import (K3_VN_FW, CurveMarginMode, MadsBrakeMode, is_k3_lfa, is_k3_vn,
+                                    k3_mads_brake_mode, k3_mads_safety_param, matches_k3_vn, supports_k3_lfa)
 from opendbc.car.hyundai.values import CAR, HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.k3_curve import K3CurveMargin
 from openpilot.selfdrive.car.k3_lfa import K3Lfa, LfaAction, LfaSwitch
 from openpilot.selfdrive.selfdrived.state import State, StateMachine
 
@@ -29,8 +30,12 @@ def get_k3():
 class TestK3Identity(unittest.TestCase):
   def test_exact_match_only(self):
     cp, fp, fw = get_k3()
+    self.assertTrue(is_k3_vn(cp))
     self.assertTrue(supports_k3_lfa(cp))
     self.assertFalse(is_k3_lfa(cp))
+    self.assertAlmostEqual(cp.wheelbase, 2.70, places=3)
+    generic_cp = CarInterface.get_params(CAR.KIA_FORTE, gen_empty_fingerprint(), [], False, True, False)
+    self.assertAlmostEqual(generic_cp.wheelbase, 2.80, places=3)
     for (ecu, addr), version in K3_VN_FW.items():
       self.assertIn(version, FW_VERSIONS[CAR.KIA_FORTE][(ecu, addr, None)])
     for i, entry in enumerate(fw):
@@ -428,3 +433,86 @@ class TestK3Lfa(unittest.TestCase):
     self.step(22, extra=Event.controlsMismatch)
     self.step(23)
     self.assertFalse(self.enabled)
+
+
+class TestK3CurveMargin(unittest.TestCase):
+  def test_exact_left_right_symmetry_and_mode_ordering(self):
+    for kph in (30, 50, 70, 90):
+      speed = kph / 3.6
+      for width in (2.9, 3.5):
+        half = width / 2.0
+        inside_shift = 0.25  # 25 cm toward inside line
+        right_guard_norm = K3CurveMargin()
+        left_guard_norm = K3CurveMargin()
+        right_guard_strong = K3CurveMargin()
+        off_guard = K3CurveMargin()
+        curv = 0.008
+        for _ in range(40):
+          r_norm = right_guard_norm.update(CurveMarginMode.NORMAL, True, speed, curv,
+                                           -half - inside_shift, half - inside_shift, 0.92, False)
+          l_norm = left_guard_norm.update(CurveMarginMode.NORMAL, True, speed, -curv,
+                                          -half + inside_shift, half + inside_shift, 0.92, False)
+          r_strong = right_guard_strong.update(CurveMarginMode.STRONG, True, speed, curv,
+                                               -half - inside_shift, half - inside_shift, 0.92, False)
+          r_off = off_guard.update(CurveMarginMode.OFF, True, speed, curv,
+                                   -half - inside_shift, half - inside_shift, 0.92, False)
+        self.assertAlmostEqual(r_norm, -l_norm, places=12)
+        self.assertEqual(r_off, curv)
+        self.assertLess(r_strong, r_norm)
+        self.assertLess(r_norm, curv)
+        self.assertGreaterEqual(r_strong, curv * 0.80 - 1e-9)
+
+  def test_no_straight_offset_and_narrow_lane_protection(self):
+    speed = 50 / 3.6
+    guard = K3CurveMargin()
+    # Straight driving or outside-of-turn tracking produces zero offset
+    for _ in range(50):
+      self.assertEqual(guard.update(CurveMarginMode.STRONG, True, speed, 0.0, -2.0, 1.4, 0.95, False), 0.0)
+      self.assertAlmostEqual(guard.update(CurveMarginMode.NORMAL, True, speed, 0.006, -1.4, 2.0, 0.95, False), 0.006)
+
+    # Small inside drift (5.5 cm): narrow 2.8m lane triggers gentle margin in NORMAL while wide 3.6m lane stays in deadband
+    narrow = K3CurveMargin()
+    wide = K3CurveMargin()
+    for _ in range(40):
+      c_narrow = narrow.update(CurveMarginMode.NORMAL, True, speed, 0.007, -1.455, 1.345, 0.95, False)
+      c_wide = wide.update(CurveMarginMode.NORMAL, True, speed, 0.007, -1.855, 1.745, 0.95, False)
+    self.assertLess(c_narrow, 0.007)
+    self.assertAlmostEqual(c_wide, 0.007)
+
+  def test_inhibits_live_mode_switch_and_smooth_fade(self):
+    speed = 55 / 3.6
+    guard = K3CurveMargin()
+    cs = structs.CarState(vEgo=speed)
+    model = log.ModelDataV2.new_message()
+    model.init('laneLines', 4)
+    model.laneLines[1].y = [-2.0]
+    model.laneLines[2].y = [1.4]
+    model.laneLineProbs = [0.0, 0.95, 0.95, 0.0]
+
+    for _ in range(30):
+      adj = guard.update_from_model(CurveMarginMode.NORMAL, True, cs, model, 0.008)
+    self.assertLess(adj, 0.008)
+    self.assertGreater(guard.trim, 0.0)
+
+    # Confidence dip fades trim smoothly rather than jumping abruptly in one frame
+    prev_trim = guard.trim
+    model.laneLineProbs = [0.0, 0.50, 0.95, 0.0]
+    faded = guard.update_from_model(CurveMarginMode.NORMAL, True, cs, model, 0.008)
+    self.assertLess(faded, 0.008)
+    self.assertLess(guard.trim, prev_trim)
+    self.assertGreater(guard.trim, 0.0)
+
+    # Driver override, blinker, lane change, or live switch to OFF resets immediately
+    model.laneLineProbs = [0.0, 0.95, 0.95, 0.0]
+    for reason in ('steer', 'blinker', 'laneChange', 'off', 'inactive'):
+      for _ in range(20):
+        guard.update_from_model(CurveMarginMode.STRONG, True, cs, model, 0.008)
+      cs_mod = cs.as_reader().as_builder()
+      cs_mod.steeringPressed = reason == 'steer'
+      cs_mod.leftBlinker = reason == 'blinker'
+      model.meta.laneChangeState = 'preLaneChange' if reason == 'laneChange' else 'off'
+      mode = CurveMarginMode.OFF if reason == 'off' else CurveMarginMode.STRONG
+      out = guard.update_from_model(mode, reason != 'inactive', cs_mod, model, 0.008)
+      self.assertEqual(out, 0.008, reason)
+      self.assertEqual(guard.trim, 0.0, reason)
+

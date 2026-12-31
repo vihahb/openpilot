@@ -37,9 +37,17 @@ Mã dùng tín hiệu `BCM_PO_11.LDA_BTN`, CAN 0, địa chỉ `0x391`, bit 4 (5
 
 K3 MADS sử dụng `steerOverride` của openpilot và giới hạn mô-men theo lực tay tài xế (`apply_driver_steer_torque_limits` và `TorqueDriverLimited` trong Panda). Khi tài xế tác động lực lên vô lăng, MADS chuyển sang `State.overriding` và tự trở lại `State.enabled` khi tài xế thả nhẹ tay; nếu bấm hủy LFA, dừng xe hoặc mất quyền Panda trong lúc đang chỉnh hướng, MADS sẽ tắt hẳn và không tự bật lại.
 
-## Cua phải ở 40–60 km/h
+## Tinh chỉnh vào cua và chống ôm vạch bụng cua (Live Tuning)
 
-Phép thử độc lập trong `k3_curve_study.py` được giữ nguyên cho mục đích nghiên cứu ngoại tuyến và không can thiệp vào bộ điều khiển trực tuyến trên xe.
+Khi nhận dạng đúng Kia K3 Việt Nam, hệ thống áp dụng đồng thời hai lớp hiệu chỉnh cho cả chế độ chạy MADS lẫn chạy SCC gốc:
+
+1. **Chuẩn hóa trục cơ sở `wheelbase = 2,70 m`**: Cập nhật đúng thông số khung gầm Kia K3 (BD) thay cho `2,80 m` của cấu hình `KIA_FORTE` dùng chung, giúp `VehicleModel` tính đúng độ cong đo được từ góc vô lăng và tránh việc bộ PID bơm dư mô-men kéo xe sát vào bụng cua.
+2. **Bộ giữ khoảng hở vạch bụng cua đối xứng 2 chiều (`K3 curve margin` — khóa `K3CurveMarginMode`, mặc định `1` — `normal`)**:
+   - Đọc trực tiếp trên luồng nền của `controlsd` mỗi `0,2 giây` (**Live Tuning** — bấm đổi trên màn hình `Settings → Driving` có hiệu lực ngay lập tức mà không cần khởi động lại tiến trình hay tắt máy):
+     - **`off` (`0`)**: Tắt bộ bù quỹ đạo cua (chỉ giữ `wheelbase = 2,70 m`) để đối chiếu A/B trực tiếp trên đường.
+     - **`normal` (`1`, mặc định)**: Khi xe đang vào cua trái hoặc cua phải ở `25–100 km/h`, cả hai vạch làn rõ (`prob >= 0,70`, rộng `2,5–4,2 m`) và xe lấn về phía vạch bụng cua vượt ngưỡng deadband (tự thu hẹp sớm hơn trên làn hẹp `< 3,3 m`), hệ thống làm dịu xung gia tốc đầu cua và giảm nhẹ độ gắt lệnh cua tối đa `14%` (tối đa `0,22 m/s²`).
+     - **`strong` (`2`)**: Tăng mức giữ khoảng cách khỏi vạch bụng cua cho đường hẹp hoặc cua gắt (giảm tối đa `20%` độ gắt lệnh cua, tối đa `0,32 m/s²`).
+   - Bộ bù đối xứng hoàn toàn giữa cua trái và cua phải, tuyệt đối không đảo dấu độ cong, tự nhả mượt khi vạch sơn mờ tạm thời và ngắt ngay lập tức khi bật xi-nhan, chuyển làn hoặc người lái tác động lực lên vô lăng.
 
 ## Chạy kiểm thử và phát lại ngoại tuyến
 

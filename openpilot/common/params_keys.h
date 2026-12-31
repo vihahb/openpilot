@@ -66,6 +66,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"IsReleaseBranch", {CLEAR_ON_MANAGER_START, BOOL}},
     {"IsTestedBranch", {CLEAR_ON_MANAGER_START, BOOL}},
     {"JoystickDebugMode", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},
+    {"K3CurveMarginMode", {PERSISTENT, INT, "1"}},
     {"K3LfaEnabled", {PERSISTENT, BOOL, "0"}},
     {"K3MadsBrakeMode", {PERSISTENT, INT, "0"}},
     {"LanguageSetting", {PERSISTENT, STRING, "en"}},

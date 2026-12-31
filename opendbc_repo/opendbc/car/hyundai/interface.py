@@ -149,6 +149,8 @@ class CarInterface(CarInterfaceBase):
       ret.steerActuatorDelay = 0.2
 
     if candidate == CAR.KIA_FORTE and matches_k3_vn(fingerprint, car_fw):
+      ret.wheelbase = 2.70
+      ret.centerToFront = ret.wheelbase * 0.4
       ret.flags |= HyundaiFlags.K3_LFA_AVAILABLE.value
 
     # Dashcam cars are missing a test route, or otherwise need validation
