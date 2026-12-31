@@ -52,24 +52,34 @@ class DrivingLayoutMici(NavScroller):
       def k3_visible():
         return ui_state.CP is not None and supports_k3_lfa(ui_state.CP) and not ui_state.has_longitudinal_control
 
-      k3_lfa = BigParamControl("K3 MADS", "K3LfaEnabled", toggle_callback=restart_needed_callback,
+      def on_k3_mads_toggle(checked: bool):
+        ui_state.params.put_bool("K3LfaEnabled", checked, block=True)
+        restart_needed_callback()
+
+      k3_lfa = BigParamControl("K3 MADS", "K3LfaEnabled", toggle_callback=on_k3_mads_toggle,
                                description="Experimental. Toggle steering independently with the LFA button.\n" +
                                            "Steering stays available when cruise is off or canceled.\n" +
                                            "Stopping at standstill disengages MADS.")
       k3_lfa.set_visible(k3_visible)
-      k3_lfa.set_enabled(lambda: not ui_state.started)
+      k3_lfa.set_enabled(lambda: not ui_state.engaged)
       self._scroller.add_widgets([k3_lfa])
       self._refresh_toggles += (("K3LfaEnabled", k3_lfa),)
 
       if b"K3MadsBrakeMode" in all_keys:
+        brake_options = ["remain active", "pause", "disengage"]
+
+        def on_k3_brake_select(val: str):
+          ui_state.params.put("K3MadsBrakeMode", brake_options.index(val), block=True)
+          restart_needed_callback()
+
         self._k3_mads_brake = BigMultiParamToggle("MADS brake mode", "K3MadsBrakeMode",
-                                                  ["remain active", "pause", "disengage"],
-                                                  toggle_callback=restart_needed_callback,
+                                                  brake_options,
+                                                  select_callback=on_k3_brake_select,
                                                   description="Remain active keeps steering while braking.\n" +
                                                               "Pause suspends steering on brake and resumes on release.\n" +
                                                               "Disengage cancels MADS on brake.")
         self._k3_mads_brake.set_visible(k3_visible)
-        self._k3_mads_brake.set_enabled(lambda: not ui_state.started)
+        self._k3_mads_brake.set_enabled(lambda: not ui_state.engaged)
         self._scroller.add_widgets([self._k3_mads_brake])
 
     enable_openpilot.set_enabled(lambda: not ui_state.engaged)

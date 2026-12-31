@@ -4,7 +4,7 @@
 
 ## Phạm vi thay đổi và cấu hình MADS
 
-Trong phần **Driving** trên giao diện Mici (comma four), hệ thống cung cấp hai tùy chọn (chỉ hiển thị khi nhận dạng đúng Kia K3 Việt Nam và chỉ cho phép đổi khi offroad):
+Trong phần **Driving** trên giao diện Mici (comma four), hệ thống cung cấp hai tùy chọn (chỉ hiển thị khi nhận dạng đúng Kia K3 Việt Nam và cho phép đổi bất cứ lúc nào openpilot đang không kích hoạt lái `not engaged`, tự động nạp lại tiến trình onroad giống nút `enable openpilot`):
 
 1. **K3 MADS** (`K3LfaEnabled`, mặc định tắt `0`): Kích hoạt chế độ tách rời giữ làn ngang (MADS) và điều khiển dọc (SCC gốc).
 2. **MADS brake mode** (`K3MadsBrakeMode`, mặc định `0` — **Remain active**): Chọn hành vi giữ làn khi đạp phanh theo phong cách sunnypilot:
