@@ -185,6 +185,7 @@ class CarState(CarStateBase):
     self.main_buttons.extend(cp.vl_all["CLU11"]["CF_Clu_CruiseSwMain"])
     lda_button_events = []
     if self.CP.flags & HyundaiFlags.HAS_LDA_BUTTON:
+      _ = cp.vl["BCM_PO_11"]["LDA_BTN"]
       for lda_btn in cp.vl_all["BCM_PO_11"]["LDA_BTN"]:
         lda_button_events.extend(create_button_events(int(lda_btn), self.lda_button, {1: ButtonType.lkas}))
         self.lda_button = int(lda_btn)
@@ -312,7 +313,8 @@ class CarState(CarStateBase):
     if CP.flags & HyundaiFlags.CANFD:
       return self.get_can_parsers_canfd(CP)
 
+    pt_msgs = [("BCM_PO_11", 50)] if CP.flags & HyundaiFlags.HAS_LDA_BUTTON else []
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 0),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_msgs, 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
     }

@@ -11,8 +11,12 @@ from urllib.parse import urlparse
 import requests
 
 from opendbc.car.hyundai.k3 import CurveMarginMode, k3_mads_brake_mode
+from openpilot.cereal import log
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.k3_lfa import LfaAction
+
+EVENT_NAMES = {v: k for k, v in log.OnroadEvent.EventName.schema.enumerants.items()}
+STATE_NAMES = {v: k for k, v in log.SelfdriveState.OpenpilotState.schema.enumerants.items()}
 
 DEFAULT_DIAG_PATH = Path(os.environ.get("K3_DIAG_PATH", "/data/k3_diag.jsonl"))
 MAX_DIAG_BYTES = 256 * 1024
@@ -91,8 +95,11 @@ class K3MadsDiagTracker:
     self._last_sig: tuple | None = None
     self._last_emit_frame = -self.HEARTBEAT_FRAMES
 
-  def record(self, frame: int, CS, lfa: LfaAction, enabled: bool, active: bool, state_name: str,
-             pandas, event_names: list, alert_text_1: str = "", alert_text_2: str = "") -> None:
+  def record(self, frame: int, CS, lfa: LfaAction, enabled: bool, active: bool, state_val,
+             pandas, event_names: list, alert_text_1: str = "", alert_text_2: str = "",
+             not_running: set[str] | None = None) -> None:
+    state_raw = getattr(state_val, "raw", state_val)
+    state_name = STATE_NAMES.get(state_raw, str(state_val))
     buttons = [f"{b.type}:{int(bool(b.pressed))}" for b in CS.buttonEvents]
     if len(pandas) >= 1:
       ps = pandas[0]
@@ -106,7 +113,8 @@ class K3MadsDiagTracker:
     else:
       p_model, p_param, p_allowed, p_fault_status, p_faults, p_rx_inv, p_hb_lost = "none", -1, False, "none", [], False, False
 
-    ev_names = [str(e) for e in event_names]
+    ev_names = [EVENT_NAMES.get(getattr(e, "raw", e), str(e)) for e in event_names]
+    dead_procs = sorted(not_running) if not_running else []
     sig = (
       lfa.name,
       bool(enabled),
@@ -125,6 +133,7 @@ class K3MadsDiagTracker:
       p_rx_inv,
       p_hb_lost,
       tuple(ev_names),
+      tuple(dead_procs),
     )
 
     periodic = (not CS.standstill) and (frame - self._last_emit_frame >= self.HEARTBEAT_FRAMES)
@@ -162,6 +171,7 @@ class K3MadsDiagTracker:
       p_rx_inv=p_rx_inv,
       p_hb_lost=p_hb_lost,
       events=ev_names,
+      not_running=dead_procs,
       alert=alert,
     )
 

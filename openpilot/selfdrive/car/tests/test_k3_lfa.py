@@ -77,6 +77,17 @@ class TestK3Identity(unittest.TestCase):
   def test_controller_only_outputs_steering_and_icon(self):
     cp, _, _ = get_k3()
     ci = CarInterface(cp)
+    # Verify real CarInterface.update() + CANParser handles empty & batched BCM_PO_11 frames without KeyError
+    cs0 = ci.update([(0, [])])
+    self.assertEqual(len(cs0.buttonEvents), 0)
+    from opendbc.can import CANPacker
+    packer = CANPacker("hyundai_can_generated")
+    m_down = packer.make_can_msg("BCM_PO_11", 0, {"LDA_BTN": 1})
+    m_up = packer.make_can_msg("BCM_PO_11", 0, {"LDA_BTN": 0})
+    cs1 = ci.update([(10_000_000, [m_down, m_up])])
+    lkas_edges = [b.pressed for b in cs1.buttonEvents if b.type == structs.CarState.ButtonEvent.Type.lkas]
+    self.assertEqual(lkas_edges, [True, False])
+
     cp.safetyConfigs[0].safetyParam = k3_mads_safety_param(MadsBrakeMode.REMAIN_ACTIVE)  # card sets this after CI creation
     ci.CS.lkas11 = defaultdict(int)
     ci.CS.clu11 = defaultdict(int)

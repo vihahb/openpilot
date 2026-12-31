@@ -590,8 +590,9 @@ class SelfdriveD:
     self.update_alerts(CS)
     if self.k3_diag is not None:
       self.k3_diag.record(self.sm.frame, CS, self._last_lfa_action, self.enabled, self.active,
-                          str(self.state_machine.state), self.sm['pandaStates'], self.events.names,
-                          self.AM.current_alert.alert_text_1, self.AM.current_alert.alert_text_2)
+                          self.state_machine.state, self.sm['pandaStates'], self.events.names,
+                          self.AM.current_alert.alert_text_1, self.AM.current_alert.alert_text_2,
+                          self.not_running_prev)
 
     self.publish_selfdriveState(CS)
 
