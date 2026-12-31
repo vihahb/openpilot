@@ -16,6 +16,7 @@ from opendbc.car.car_helpers import interfaces
 from opendbc.car.hyundai.k3 import CurveMarginMode, MadsBrakeMode, is_k3_lfa, is_k3_vn, k3_mads_brake_mode
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.car.k3_curve import K3CurveMargin
+from openpilot.selfdrive.car.k3_diag import K3CurveDiagTracker
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -45,6 +46,7 @@ class Controls:
     self.k3_lfa = is_k3_lfa(self.CP)
     self.k3_mads_pause = self.k3_lfa and k3_mads_brake_mode(self.CP) == MadsBrakeMode.PAUSE
     self.k3_curve_margin = K3CurveMargin() if self.k3_vn else None
+    self.k3_curve_diag = K3CurveDiagTracker() if self.k3_vn else None
     self.k3_curve_mode = CurveMarginMode.NORMAL
     self._has_curve_param = self.k3_vn and b"K3CurveMarginMode" in self.params.all_keys()
 
@@ -133,12 +135,14 @@ class Controls:
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
     if self.sm.valid['lateralManeuverPlan']:
-      new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
+      raw_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
+      new_desired_curvature = raw_desired_curvature
     else:
-      new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
+      raw_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
+      new_desired_curvature = raw_desired_curvature
       if self.k3_curve_margin is not None:
         new_desired_curvature = self.k3_curve_margin.update_from_model(
-          self.k3_curve_mode, CC.latActive, CS, model_v2, new_desired_curvature
+          self.k3_curve_mode, CC.latActive, CS, model_v2, raw_desired_curvature
         )
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
     lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
@@ -147,6 +151,11 @@ class Controls:
     steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
                                                      self.steer_limited_by_safety, self.desired_curvature,
                                                      curvature_limited, lat_delay)
+    if self.k3_curve_diag is not None:
+      trim = self.k3_curve_margin.trim if self.k3_curve_margin is not None else 0.0
+      self.k3_curve_diag.record(self.k3_curve_mode, CC.latActive, CS, model_v2,
+                                raw_desired_curvature, new_desired_curvature, self.curvature,
+                                trim, float(steer), self.steer_limited_by_safety)
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:
       actuators.curvature = float(lateral_output)

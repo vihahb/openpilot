@@ -7,7 +7,7 @@ import openpilot.cereal.messaging as messaging
 
 from openpilot.cereal import log
 from opendbc.car.structs import car
-from opendbc.car.hyundai.k3 import is_k3_lfa
+from opendbc.car.hyundai.k3 import is_k3_lfa, is_k3_vn
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient
 
@@ -18,6 +18,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.k3_diag import K3MadsDiagTracker
 from openpilot.selfdrive.car.k3_lfa import K3Lfa, LfaAction
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
@@ -64,6 +65,8 @@ class SelfdriveD:
 
     self.car_events = CarEvents(self.CP)
     self.k3_lfa = K3Lfa(self.CP) if is_k3_lfa(self.CP) else None
+    self.k3_diag = K3MadsDiagTracker(self.CP) if is_k3_vn(self.CP) else None
+    self._last_lfa_action = LfaAction.OFF
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -251,6 +254,7 @@ class SelfdriveD:
       lfa = self.k3_lfa.update(CS, self.enabled, self.sm.frame, self.sm['pandaStates'], valid, CS is not self.CS_prev)
       if not CS.canValid and lfa == LfaAction.CANCEL:
         self.events.add(EventName.buttonCancel)
+    self._last_lfa_action = lfa
 
     # Add car events, ignore if CAN isn't valid
     if CS.canValid:
@@ -584,6 +588,10 @@ class SelfdriveD:
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
     self.update_alerts(CS)
+    if self.k3_diag is not None:
+      self.k3_diag.record(self.sm.frame, CS, self._last_lfa_action, self.enabled, self.active,
+                          str(self.state_machine.state), self.sm['pandaStates'], self.events.names,
+                          self.AM.current_alert.alert_text_1, self.AM.current_alert.alert_text_2)
 
     self.publish_selfdriveState(CS)
 

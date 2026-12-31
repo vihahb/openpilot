@@ -10,8 +10,10 @@ from opendbc.car.hyundai.values import CAR, HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.car.k3_curve import K3CurveMargin
+from openpilot.selfdrive.car.k3_diag import K3CurveDiagTracker, K3DiagWriter, K3MadsDiagTracker, upload_k3_diag_bundle
 from openpilot.selfdrive.car.k3_lfa import K3Lfa, LfaAction, LfaSwitch
 from openpilot.selfdrive.selfdrived.state import State, StateMachine
+from tools.car_porting.k3_fetch_log import load_bundle_from_text, resolve_urls, summarize_bundle
 
 Event = log.OnroadEvent.EventName
 
@@ -528,4 +530,88 @@ class TestK3CurveMargin(unittest.TestCase):
       out = guard.update_from_model(mode, reason != 'inactive', cs_mod, model, 0.008)
       self.assertEqual(out, 0.008, reason)
       self.assertEqual(guard.trim, 0.0, reason)
+
+
+class TestK3LiveDiagAndUpload(unittest.TestCase):
+  def test_diag_trackers_bundle_privacy_upload_and_summary(self):
+    import tempfile
+    from pathlib import Path
+
+    class DummyParams:
+      def __init__(self):
+        self.store = {
+          "GitBranch": "kia-k3-vn-mads",
+          "GitCommit": "9065b7d123456789",
+          "Version": "1.0.0",
+          "CurrentRoute": "eb260200c85186df/00000012--abcd1234",
+          "OpenpilotEnabledToggle": 1,
+          "K3LfaEnabled": 1,
+          "K3MadsBrakeMode": 0,
+          "K3CurveMarginMode": 1,
+          "K3LastLogUrl": "",
+        }
+
+      def all_keys(self):
+        return [k.encode() for k in self.store]
+
+      def get(self, k, return_default=False):
+        return self.store.get(k)
+
+      def put(self, k, v, block=False):
+        self.store[k] = v
+
+    class FakeResp:
+      status_code = 201
+      text = "https://paste.rs/K3VNM\n"
+
+    class FakeSession:
+      def __init__(self):
+        self.last_payload = ""
+
+      def post(self, url, data=b"", **kwargs):
+        self.last_payload = data.decode("utf-8") if isinstance(data, bytes) else str(data)
+        return FakeResp()
+
+    with tempfile.TemporaryDirectory() as tmp:
+      diag_file = Path(tmp) / "k3_diag.jsonl"
+      writer = K3DiagWriter(diag_file)
+      cp, _, _ = get_k3()
+      cp.carVin = "SECRET_VIN_1234567"
+      cp.safetyConfigs[0].safetyParam = k3_mads_safety_param(MadsBrakeMode.REMAIN_ACTIVE)
+
+      mads_tracker = K3MadsDiagTracker(cp, writer=writer)
+      curve_tracker = K3CurveDiagTracker(writer=writer)
+      panda = log.PandaState.new_message(safetyModel='hyundai', safetyParam=cp.safetyConfigs[0].safetyParam,
+                                         controlsAllowed=True, faultStatus='faultTemp', faults=['interruptRateCan2'])
+      cs = structs.CarState(gearShifter='drive', canValid=True, vEgo=15.0,
+                            buttonEvents=[{'type': 'lkas', 'pressed': True}])
+      mads_tracker.record(10, cs, LfaAction.ENGAGE, True, True, "enabled", [panda], [Event.buttonEnable])
+
+      model = log.ModelDataV2.new_message()
+      model.init('laneLines', 4)
+      model.laneLines[1].y = [-1.9]
+      model.laneLines[2].y = [1.45]
+      model.laneLineProbs = [0.0, 0.95, 0.95, 0.0]
+      for _ in range(105):
+        curve_tracker.record(CurveMarginMode.NORMAL, True, cs, model, -0.006, -0.0054, -0.0053, 0.08, -0.25, False)
+      writer.flush(timeout=1.0)
+
+      params = DummyParams()
+      session = FakeSession()
+      ok, short, full_url = upload_k3_diag_bundle(params, diag_path=diag_file, CP=cp, session=session)
+      self.assertTrue(ok)
+      self.assertEqual(short, "paste.rs/K3VNM")
+      self.assertEqual(full_url, "https://paste.rs/K3VNM")
+      self.assertEqual(params.store["K3LastLogUrl"], "paste.rs/K3VNM")
+      # Privacy check: neither VIN nor raw dongleId may appear in uploaded payload
+      self.assertNotIn("SECRET_VIN_1234567", session.last_payload)
+      self.assertNotIn("eb260200c85186df", session.last_payload)
+
+      bundle = load_bundle_from_text(session.last_payload)
+      summary = summarize_bundle(bundle)
+      self.assertEqual(summary["counts"]["mads"], 1)
+      self.assertGreaterEqual(summary["counts"]["curve"], 1)
+      self.assertEqual(summary["curve_inside_clearance"]["right_turns"]["min_m"], 1.45)
+      self.assertEqual(resolve_urls("K3VNM")[0], "https://paste.rs/K3VNM")
+
 

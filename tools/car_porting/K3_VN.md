@@ -49,6 +49,21 @@ Khi nhận dạng đúng Kia K3 Việt Nam, hệ thống áp dụng đồng th�
      - **`strong` (`2`)**: Tăng mức giữ khoảng cách khỏi vạch bụng cua cho đường hẹp hoặc cua gắt (giảm tối đa `20%` độ gắt lệnh cua, tối đa `0,32 m/s²`).
    - Bộ bù đối xứng hoàn toàn giữa cua trái và cua phải, tuyệt đối không đảo dấu độ cong, tự nhả mượt khi vạch sơn mờ tạm thời và ngắt ngay lập tức khi bật xi-nhan, chuyển làn hoặc người lái tác động lực lên vô lăng.
 
+## Thu thập log trực tiếp qua Internet (1 chạm trên màn hình + Comma Connect)
+
+Hệ thống tự động ghi nhật ký chẩn đoán K3 không chặn vòng lặp thời gian thực 100 Hz ([k3_diag.py](../../openpilot/selfdrive/car/k3_diag.py)) theo đồng thời hai kênh:
+
+1. **Tự động lưu vào `qlog.zst` trên Comma Connect**: Mọi sự kiện nhấn phím vô lăng (`lkas`, `SET`, `RES`, `CANCEL`), chuyển trạng thái MADS (`ENGAGE`, `ACTIVE`, `PAUSED`, `CANCEL`, `REFUSE`), trạng thái/lỗi Panda và thông số cách vạch bụng cua trái/phải (`k3_mads_diag`, `k3_curve_diag`) đều được phát qua `cloudlog` vào `qlog.zst`.
+2. **Nút 1 chạm `send K3 log` trong `Settings → Driving`**:
+   - Khi xe đang không kích hoạt lái (`not engaged`) và comma four có Wi-Fi hoặc 4G/Hotspot, bấm **`send K3 log`** trên màn hình sẽ tải ngay gói JSON chẩn đoán gọn nhẹ (đã loại bỏ VIN, GPS và mã định danh cá nhân) lên HTTPS và hiển thị mã ngắn 5–9 ký tự ngay trên màn hình (ví dụ: `paste.rs/K3VNM`).
+   - Trên máy tính, chỉ cần chạy lệnh dưới đây với mã ngắn (hoặc đọc trực tiếp từ `qlog.zst` / SSH) để xem toàn bộ phân tích MADS và quỹ đạo cua:
+
+```sh
+python -m tools.car_porting.k3_fetch_log K3VNM
+python -m tools.car_porting.k3_fetch_log --ssh comma@192.168.1.50
+python -m tools.car_porting.k3_fetch_log qlog.zst
+```
+
 ## Chạy kiểm thử và phát lại ngoại tuyến
 
 Chạy từ thư mục gốc trong môi trường phát triển của dự án:

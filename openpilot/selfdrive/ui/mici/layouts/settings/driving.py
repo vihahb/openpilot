@@ -1,8 +1,11 @@
+import threading
 from opendbc.car.hyundai.k3 import is_k3_vn, supports_k3_lfa
 from openpilot.cereal import log
+from openpilot.selfdrive.car.k3_diag import upload_k3_diag_bundle
 
 from openpilot.system.ui.widgets.scroller import NavScroller
-from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle
+from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl, BigMultiParamToggle
+from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -48,6 +51,8 @@ class DrivingLayoutMici(NavScroller):
     # An older, prebuilt params library will not know these keys.
     self._k3_mads_brake: BigMultiParamToggle | None = None
     self._k3_curve_margin: BigMultiParamToggle | None = None
+    self._k3_uploading = False
+    self._k3_upload_result: tuple[bool, str, str] | None = None
     all_keys = ui_state.params.all_keys()
     if b"K3CurveMarginMode" in all_keys:
       curve_options = ["off", "normal", "strong"]
@@ -96,6 +101,19 @@ class DrivingLayoutMici(NavScroller):
         self._k3_mads_brake.set_enabled(lambda: not ui_state.engaged)
         self._scroller.add_widgets([self._k3_mads_brake])
 
+    last_log_code = (ui_state.params.get("K3LastLogUrl") or "") if b"K3LastLogUrl" in all_keys else ""
+    self._k3_log_btn = BigButton(
+      "send K3 log",
+      last_log_code or "tap to upload",
+      gui_app.texture("icons_mici/settings/device/update.png", 64, 75),
+      description="Upload sanitized Kia K3 MADS and curve telemetry over Wi-Fi or 4G.\n" +
+                  "Share the short code shown on screen for instant remote analysis.",
+    )
+    self._k3_log_btn.set_visible(lambda: ui_state.CP is None or is_k3_vn(ui_state.CP))
+    self._k3_log_btn.set_enabled(lambda: not ui_state.engaged and not self._k3_uploading)
+    self._k3_log_btn.set_click_callback(self._start_k3_log_upload)
+    self._scroller.add_widgets([self._k3_log_btn])
+
     enable_openpilot.set_enabled(lambda: not ui_state.engaged)
     always_on_dm_toggle.set_enabled(not ui_state.params.get_bool("AlwaysOnDMLock"))
 
@@ -105,8 +123,30 @@ class DrivingLayoutMici(NavScroller):
 
     ui_state.add_engaged_transition_callback(self._update_toggles)
 
+  def _start_k3_log_upload(self):
+    if self._k3_uploading or ui_state.engaged:
+      return
+    self._k3_uploading = True
+    self._k3_upload_result = None
+    self._k3_log_btn.set_value("uploading...")
+
+    def worker():
+      self._k3_upload_result = upload_k3_diag_bundle(ui_state.params, CP=ui_state.CP)
+
+    threading.Thread(target=worker, name="k3_log_upload", daemon=True).start()
+
   def _update_state(self):
     super()._update_state()
+
+    if self._k3_upload_result is not None:
+      ok, short, detail = self._k3_upload_result
+      self._k3_upload_result = None
+      self._k3_uploading = False
+      self._k3_log_btn.set_value(short)
+      if ok:
+        gui_app.push_widget(BigDialog("K3 log code", short))
+      else:
+        gui_app.push_widget(BigDialog("upload failed", detail))
 
     if ui_state.sm.updated["selfdriveState"]:
       personality = PERSONALITY_TO_INT[ui_state.sm["selfdriveState"].personality]
