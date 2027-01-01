@@ -1,5 +1,6 @@
 from enum import IntEnum
 
+from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiSafetyFlags
 from opendbc.car.structs import CarParams
 
@@ -73,3 +74,16 @@ def supports_k3_lfa(CP: CarParams) -> bool:
 
 def is_k3_lfa(CP: CarParams) -> bool:
   return supports_k3_lfa(CP) and CP.safetyConfigs[0].safetyParam in K3_MADS_PARAM_TO_MODE
+
+
+K3_RADAR_UDS_ADDR = 0x7D0
+K3_RADAR_SCC_ADDRS = (0x420, 0x421)
+K3_RADAR_ENABLE_RX_TX_MSG = b"\x03\x28\x80\x01\x00\x00\x00\x00"
+K3_RADAR_DEFAULT_SESSION_MSG = b"\x02\x10\x01\x00\x00\x00\x00\x00"
+
+
+def make_k3_radar_wakeup_msgs(bus: int = 0) -> list[CanData]:
+  return [
+    CanData(K3_RADAR_UDS_ADDR, K3_RADAR_ENABLE_RX_TX_MSG, bus),
+    CanData(K3_RADAR_UDS_ADDR, K3_RADAR_DEFAULT_SESSION_MSG, bus),
+  ]

@@ -338,9 +338,11 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // UDS: Only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") allowed on diagnostics address
+  // UDS: Only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") and radar wakeup
+  // ("\x03\x28\x80\x01\x00\x00\x00\x00", "\x02\x10\x01\x00\x00\x00\x00\x00") allowed on diagnostics address
   if (msg->addr == 0x7D0U) {
-    if (GET_BYTES_64_LE(msg, 0, 8) != 0x0000000000803E02ULL) {
+    const uint64_t uds_cmd = GET_BYTES_64_LE(msg, 0, 8);
+    if ((uds_cmd != 0x0000000000803E02ULL) && (uds_cmd != 0x0000000001802803ULL) && (uds_cmd != 0x0000000000011002ULL)) {
       tx = false;
     }
   }

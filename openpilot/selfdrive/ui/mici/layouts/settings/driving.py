@@ -1,5 +1,5 @@
 import threading
-from opendbc.car.hyundai.k3 import is_k3_vn, supports_k3_lfa
+from opendbc.car.hyundai.k3 import is_k3_vn
 from openpilot.cereal import log
 from openpilot.selfdrive.car.k3_diag import upload_k3_diag_bundle
 
@@ -7,7 +7,7 @@ from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl, BigMultiParamToggle
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog
 from openpilot.system.ui.lib.application import gui_app
-from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
+from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback, set_alpha_longitudinal_enabled
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
 
@@ -67,9 +67,27 @@ class DrivingLayoutMici(NavScroller):
       self._k3_curve_margin.set_visible(lambda: ui_state.CP is not None and is_k3_vn(ui_state.CP))
       self._scroller.add_widgets([self._k3_curve_margin])
 
+    if b"AlphaLongitudinalEnabled" in all_keys:
+      def k3_alpha_visible():
+        return (not ui_state.is_release and ui_state.CP is not None
+                and is_k3_vn(ui_state.CP) and ui_state.CP.alphaLongitudinalAvailable)
+
+      def on_k3_alpha_long_toggle(checked: bool):
+        set_alpha_longitudinal_enabled(checked)
+        self._update_toggles()
+
+      alpha_long = BigParamControl("alpha longitudinal", "AlphaLongitudinalEnabled", toggle_callback=on_k3_alpha_long_toggle,
+                                   description="Experimental openpilot gas, brake, and steering control (engage with SET -).\n" +
+                                               "Disables stock radar/AEB while active; turning off wakes stock radar.")
+      alpha_long.set_visible(k3_alpha_visible)
+      alpha_long.set_enabled(lambda: not ui_state.engaged)
+      self._scroller.add_widgets([alpha_long])
+      self._refresh_toggles += (("AlphaLongitudinalEnabled", alpha_long),)
+
     if b"K3LfaEnabled" in all_keys:
       def k3_visible():
-        return ui_state.CP is not None and supports_k3_lfa(ui_state.CP) and not ui_state.has_longitudinal_control
+        return (ui_state.CP is not None and is_k3_vn(ui_state.CP)
+                and not ui_state.CP.dashcamOnly and not ui_state.has_longitudinal_control)
 
       def on_k3_mads_toggle(checked: bool):
         ui_state.params.put_bool("K3LfaEnabled", checked, block=True)

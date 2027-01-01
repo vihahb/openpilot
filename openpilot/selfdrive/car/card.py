@@ -17,7 +17,7 @@ from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallabl
 from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
-from opendbc.car.hyundai.k3 import k3_mads_safety_param, supports_k3_lfa
+from opendbc.car.hyundai.k3 import K3_RADAR_SCC_ADDRS, is_k3_vn, k3_mads_safety_param, make_k3_radar_wakeup_msgs, supports_k3_lfa
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
@@ -57,6 +57,46 @@ def can_comm_callbacks(logcan: messaging.SubSocket, sendcan: messaging.PubSocket
     sendcan.send(can_list_to_can_capnp(msgs, msgtype='sendcan'))
 
   return can_recv, can_send
+
+
+RADAR_HANDOVER_MAX_FRAMES = 25  # 250 ms max at 100 Hz; radar typically resumes 0x420/0x421 in ~20-40 ms
+RADAR_HANDOVER_TX_FRAMES = (0, 2, 4)
+
+
+class AlphaRadarHandover:
+  def __init__(self, active_long: bool) -> None:
+    self.active_long = active_long
+    self.requested = False
+    self.frames = 0
+    self.radar_awake = False
+    self.cycle_sent = False
+
+  def request_if_disabled(self, alpha_long_enabled: bool) -> bool:
+    if self.active_long and not alpha_long_enabled and not self.requested:
+      self.requested = True
+    return self.requested
+
+  def observe_can(self, can_list: list[list[CanData]]) -> None:
+    if not self.requested or self.radar_awake:
+      return
+    for packet in can_list:
+      for msg in packet:
+        if msg.src == 0 and msg.address in K3_RADAR_SCC_ADDRS:
+          self.radar_awake = True
+          return
+
+  def step(self, initialized: bool) -> tuple[list[CanData], bool]:
+    if not self.requested or self.cycle_sent:
+      return [], False
+    if not initialized:
+      self.cycle_sent = True
+      return make_k3_radar_wakeup_msgs(0), True
+    msgs = make_k3_radar_wakeup_msgs(0) if (not self.radar_awake and self.frames in RADAR_HANDOVER_TX_FRAMES) else []
+    self.frames += 1
+    if self.radar_awake or self.frames >= RADAR_HANDOVER_MAX_FRAMES:
+      self.cycle_sent = True
+      return msgs, True
+    return msgs, False
 
 
 class Car:
@@ -162,6 +202,7 @@ class Car:
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
+    self.radar_handover = AlphaRadarHandover(bool(self.CP.openpilotLongitudinalControl and not self.CP.passive and is_k3_vn(self.CP)))
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
@@ -171,6 +212,7 @@ class Car:
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+    self.radar_handover.observe_can(can_list)
 
     # Update carState from CAN
     CS = self.CI.update(can_list)
@@ -256,7 +298,14 @@ class Car:
 
     initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])
-    if not self.CP.passive and initialized:
+    if self.radar_handover.requested:
+      wakeup_msgs, should_cycle = self.radar_handover.step(initialized or self.initialized_prev)
+      if len(wakeup_msgs) > 0:
+        self.pm.send('sendcan', can_list_to_can_capnp(wakeup_msgs, msgtype='sendcan', valid=True))
+      if should_cycle:
+        cloudlog.warning(f"K3 radar wakeup handover complete (awake={self.radar_handover.radar_awake}, frames={self.radar_handover.frames})")
+        self.params.put_bool("OnroadCycleRequested", True)
+    elif not self.CP.passive and initialized:
       self.controls_update(CS, self.sm['carControl'])
 
     self.initialized_prev = initialized
@@ -266,7 +315,9 @@ class Car:
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
       self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
-      time.sleep(0.1)
+      if self.radar_handover.active_long:
+        self.radar_handover.request_if_disabled(self.params.get_bool("AlphaLongitudinalEnabled"))
+      time.sleep(0.05)
 
   def card_thread(self):
     e = threading.Event()
@@ -277,6 +328,11 @@ class Car:
         self.step()
         self.rk.monitor_time()
     finally:
+      if self.radar_handover.active_long and self.initialized_prev and not self.radar_handover.radar_awake:
+        try:
+          self.pm.send('sendcan', can_list_to_can_capnp(make_k3_radar_wakeup_msgs(0), msgtype='sendcan', valid=True))
+        except Exception:
+          pass
       e.set()
       t.join()
 

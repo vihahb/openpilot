@@ -2,13 +2,17 @@ import unittest
 from collections import defaultdict
 
 from opendbc.car import gen_empty_fingerprint, structs
+from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.fingerprints import FW_VERSIONS
 from opendbc.car.hyundai.interface import CarInterface
-from opendbc.car.hyundai.k3 import (K3_VN_FW, CurveMarginMode, MadsBrakeMode, is_k3_lfa, is_k3_vn,
-                                    k3_mads_brake_mode, k3_mads_safety_param, matches_k3_vn, supports_k3_lfa)
+from opendbc.car.hyundai.k3 import (K3_RADAR_DEFAULT_SESSION_MSG, K3_RADAR_ENABLE_RX_TX_MSG, K3_RADAR_UDS_ADDR,
+                                    K3_VN_FW, CurveMarginMode, MadsBrakeMode, is_k3_lfa, is_k3_vn,
+                                    k3_mads_brake_mode, k3_mads_safety_param, make_k3_radar_wakeup_msgs,
+                                    matches_k3_vn, supports_k3_lfa)
 from opendbc.car.hyundai.values import CAR, HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.card import AlphaRadarHandover, RADAR_HANDOVER_MAX_FRAMES
 from openpilot.selfdrive.car.k3_curve import K3CurveMargin
 from openpilot.selfdrive.car.k3_diag import K3CurveDiagTracker, K3DiagWriter, K3MadsDiagTracker, upload_k3_diag_bundle
 from openpilot.selfdrive.car.k3_lfa import K3Lfa, LfaAction, LfaSwitch
@@ -739,5 +743,82 @@ class TestK3LiveDiagAndUpload(unittest.TestCase):
       self.assertGreaterEqual(summary["counts"]["curve"], 1)
       self.assertEqual(summary["curve_inside_clearance"]["right_turns"]["min_m"], 1.45)
       self.assertEqual(resolve_urls("K3VNM")[0], "https://paste.rs/K3VNM")
+
+
+class TestK3AlphaRadarWakeup(unittest.TestCase):
+  def test_wakeup_frames_and_car_interface_init_guarantee(self):
+    msgs = make_k3_radar_wakeup_msgs(0)
+    self.assertEqual(msgs, [
+      CanData(K3_RADAR_UDS_ADDR, K3_RADAR_ENABLE_RX_TX_MSG, 0),
+      CanData(K3_RADAR_UDS_ADDR, K3_RADAR_DEFAULT_SESSION_MSG, 0),
+    ])
+    self.assertEqual(K3_RADAR_ENABLE_RX_TX_MSG, b"\x03\x28\x80\x01\x00\x00\x00\x00")
+    self.assertEqual(K3_RADAR_DEFAULT_SESSION_MSG, b"\x02\x10\x01\x00\x00\x00\x00\x00")
+
+    # CarInterface.init with openpilotLongitudinalControl=False on Kia K3 VN sends wakeup frames on bus 0
+    cp, _, _ = get_k3()
+    sent: list[CanData] = []
+    CarInterface.init(cp, lambda wait_for_one=False: [], sent.extend)
+    self.assertEqual(sent, msgs)
+
+    # Generic non-K3 KIA_FORTE with stock longitudinal does not emit wakeup frames
+    generic_cp = CarInterface.get_params(CAR.KIA_FORTE, gen_empty_fingerprint(), [], False, True, False)
+    generic_sent: list[CanData] = []
+    CarInterface.init(generic_cp, lambda wait_for_one=False: [], generic_sent.extend)
+    self.assertEqual(generic_sent, [])
+
+  def test_zero_gap_live_handover_waits_for_stock_scc_then_cycles(self):
+    handover = AlphaRadarHandover(active_long=True)
+    self.assertFalse(handover.request_if_disabled(True))
+    self.assertEqual(handover.step(True), ([], False))
+
+    # User toggles alpha longitudinal OFF while onroad
+    self.assertTrue(handover.request_if_disabled(False))
+
+    # Frame 0: sends wakeup frames immediately, does not cycle yet before radar responds
+    msgs0, cycle0 = handover.step(True)
+    self.assertEqual(msgs0, make_k3_radar_wakeup_msgs(0))
+    self.assertFalse(cycle0)
+
+    # Frame 1: quiet wait; bus 2 or non-SCC messages do not mark radar awake
+    handover.observe_can([[CanData(0x420, bytes(8), 2), CanData(0x340, bytes(8), 0)]])
+    self.assertFalse(handover.radar_awake)
+    msgs1, cycle1 = handover.step(True)
+    self.assertEqual(msgs1, [])
+    self.assertFalse(cycle1)
+
+    # Frame 2: retries wakeup frames while still waiting for 0x420/0x421
+    msgs2, cycle2 = handover.step(True)
+    self.assertEqual(msgs2, make_k3_radar_wakeup_msgs(0))
+    self.assertFalse(cycle2)
+
+    # Frame 3 (~30 ms): stock radar resumes broadcasting 0x421 (SCC12) on CAN bus 0 -> triggers OnroadCycleRequested once
+    handover.observe_can([[CanData(0x421, bytes(8), 0)]])
+    self.assertTrue(handover.radar_awake)
+    msgs3, cycle3 = handover.step(True)
+    self.assertEqual(msgs3, [])
+    self.assertTrue(cycle3)
+    self.assertEqual(handover.step(True), ([], False))
+
+  def test_handover_timeout_and_preinit_fast_cycle(self):
+    # Pre-init toggle cycles immediately after sending wakeup frames
+    pre = AlphaRadarHandover(active_long=True)
+    pre.request_if_disabled(False)
+    msgs_pre, cycle_pre = pre.step(False)
+    self.assertEqual(msgs_pre, make_k3_radar_wakeup_msgs(0))
+    self.assertTrue(cycle_pre)
+    self.assertEqual(pre.step(False), ([], False))
+
+    # If bus 0 never sees 0x420/0x421, handover still cycles cleanly at RADAR_HANDOVER_MAX_FRAMES (250 ms)
+    timed = AlphaRadarHandover(active_long=True)
+    timed.request_if_disabled(False)
+    tx_count = 0
+    for i in range(RADAR_HANDOVER_MAX_FRAMES):
+      msgs, cycle = timed.step(True)
+      if msgs:
+        tx_count += 1
+      self.assertEqual(cycle, i == RADAR_HANDOVER_MAX_FRAMES - 1)
+    self.assertEqual(tx_count, 3)
+
 
 

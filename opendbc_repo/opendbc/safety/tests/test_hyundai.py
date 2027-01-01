@@ -168,6 +168,20 @@ class TestHyundaiLongitudinalSafety(hyundai_common.HyundaiLongitudinalBase, Test
     self.assertFalse(self._tx(self._accel_msg(0, accel_value=5.0)))
     self.assertFalse(self._tx(self._accel_msg(5.0, accel_value=0)))
 
+  def test_radar_wakeup_uds_allowed(self):
+    from opendbc.safety.tests.libsafety import libsafety_py
+    addr, bus = self.DISABLED_ECU_UDS_MSG
+    for should_tx, msg in (
+      (True, b"\x02\x3E\x80\x00\x00\x00\x00\x00"),   # TesterPresent (suppress response)
+      (True, b"\x03\x28\x80\x01\x00\x00\x00\x00"),   # CommunicationControl: ENABLE_RX_ENABLE_TX, NORMAL
+      (True, b"\x02\x10\x01\x00\x00\x00\x00\x00"),   # DiagnosticSessionControl: DEFAULT_SESSION
+      (False, b"\x03\x28\x83\x01\x00\x00\x00\x00"),  # CommunicationControl: DISABLE_RX_DISABLE_TX
+      (False, b"\x02\x10\x03\x00\x00\x00\x00\x00"),  # DiagnosticSessionControl: EXTENDED_DIAGNOSTIC
+      (False, b"\x02\x11\x01\x00\x00\x00\x00\x00"),  # ECUReset: HARD
+    ):
+      pkt = libsafety_py.make_CANPacket(addr, bus, msg)
+      self.assertEqual(should_tx, self._tx(pkt), msg.hex())
+
 
 class TestHyundaiLongitudinalSafetyCameraSCC(hyundai_common.HyundaiLongitudinalBase, TestHyundaiSafety):
   SAFETY_PARAM = HyundaiSafetyFlags.LONG | HyundaiSafetyFlags.CAMERA_SCC
@@ -200,6 +214,9 @@ class TestHyundaiLongitudinalSafetyCameraSCC(hyundai_common.HyundaiLongitudinalB
     self.assertFalse(self._tx(self._accel_msg(5.0, accel_value=0)))
 
   def test_tester_present_allowed(self):
+    pass
+
+  def test_radar_wakeup_uds_allowed(self):
     pass
 
 
