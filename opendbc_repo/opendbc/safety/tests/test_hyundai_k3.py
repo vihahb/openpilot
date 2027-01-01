@@ -167,6 +167,7 @@ class TestK3Lfa(common.SafetyTestBase):
     self.sample(cruise=True)
     self.assertTrue(self.safety.get_controls_allowed())
     self.assertTrue(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=1)))  # resume allowed while SCC active
+    self.assertTrue(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=2)))  # set/decel allowed while SCC active for curve speed
     self.assertTrue(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=4)))  # cancel allowed while SCC active
     self.sample(button=4, cruise=True)  # Cruise CANCEL button must not drop MADS
     self.assertTrue(self.safety.get_controls_allowed())
@@ -174,6 +175,7 @@ class TestK3Lfa(common.SafetyTestBase):
     self.assertTrue(self.safety.get_controls_allowed())
     self.assertTrue(self.torque(3))
     self.assertFalse(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=1)))  # resume blocked once SCC is off
+    self.assertFalse(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=2)))  # set/decel blocked once SCC is off
 
     # LFA button toggles MADS off and back on independently while SCC stays active
     self.sample(button=2)
@@ -182,9 +184,12 @@ class TestK3Lfa(common.SafetyTestBase):
     self.sample(True, cruise=True)  # LFA press turns MADS steering off while SCC remains active
     self.assertFalse(self.safety.get_controls_allowed())
     self.assertFalse(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=1)))
+    self.assertFalse(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=2)))
     self.assertTrue(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=4)))
-    self.sequence([0, 0, 0, 1, 1, 0], cruise=True)  # LFA short tap turns MADS steering back on
+    self.sequence([0, 0, 0, 1, 1, 0], cruise=True)  # LFA short tap turns MADS steering back on while SCC stays active
     self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=1)))
+    self.assertTrue(self._tx(self.msg("CLU11", CF_Clu_CruiseSwState=2)))
 
   def test_missing_stale_or_invalid_rx(self):
     self.sequence([0, 1, 1, 0], skip="MDPS12")
@@ -251,12 +256,12 @@ class TestK3Lfa(common.SafetyTestBase):
     for sign in (-1, 1):
       for _ in range(common.MAX_SAMPLE_VALS):
         self._rx(self.msg("MDPS12", CR_Mdps_StrColTq=0))
-      self.safety.set_desired_torque_last(sign * 252)
-      self.safety.set_rt_torque_last(sign * 252)
-      self.assertTrue(self.torque(sign * 255))
-      self.assertFalse(self.torque(sign * 256))
+      self.safety.set_desired_torque_last(sign * 381)
+      self.safety.set_rt_torque_last(sign * 381)
+      self.assertTrue(self.torque(sign * 384))
+      self.assertFalse(self.torque(sign * 385))
       for _ in range(common.MAX_SAMPLE_VALS):
-        self._rx(self.msg("MDPS12", CR_Mdps_StrColTq=-sign * 200))
+        self._rx(self.msg("MDPS12", CR_Mdps_StrColTq=-sign * 250))
       self.assertFalse(self.torque(sign * 1))
 
   def test_wrong_bus_or_length_does_not_engage(self):

@@ -191,7 +191,8 @@ class K3CurveDiagTracker:
 
   def record(self, mode: CurveMarginMode, lat_active: bool, CS, model_v2,
              raw_curv: float, adj_curv: float, act_curv: float, trim: float,
-             torque: float, steer_limited: bool, edge_trim: float = 0.0, unwind_trim: float = 0.0) -> None:
+             torque: float, steer_limited: bool, edge_trim: float = 0.0, unwind_trim: float = 0.0,
+             steer_max_can: int = 255, scc_curve_kph: float = 0.0) -> None:
     self._frame += 1
     mode_changed = mode != self._last_mode
     self._last_mode = mode
@@ -259,6 +260,8 @@ class K3CurveDiagTracker:
       inside_shift_m=round(inside_shift, 3),
       prob=round(prob, 2),
       torque=round(float(torque), 3),
+      steer_max=int(steer_max_can),
+      scc_curve_kph=round(float(scc_curve_kph), 1),
       angle_deg=round(float(CS.steeringAngleDeg), 2),
       steer_pressed=bool(CS.steeringPressed),
       limited=bool(steer_limited),
@@ -354,6 +357,9 @@ def build_k3_diag_bundle(params, diag_path: Path = DEFAULT_DIAG_PATH, CP=None) -
       "k3_mads_enabled": bool(_safe_param_int(params, "K3LfaEnabled", 0)),
       "k3_mads_brake_mode": _safe_param_int(params, "K3MadsBrakeMode", 0),
       "k3_curve_margin_mode": _safe_param_int(params, "K3CurveMarginMode", 1),
+      "k3_steer_max_mode": _safe_param_int(params, "K3SteerMaxMode", 1),
+      "k3_scc_curve_mode": _safe_param_int(params, "K3SccCurveMode", 1),
+      "k3_long_mode": _safe_param_int(params, "K3LongMode", 0),
     },
     "car": car_summary,
     "event_count": len(events),

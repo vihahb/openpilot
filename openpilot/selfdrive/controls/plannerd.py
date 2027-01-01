@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from opendbc.car.hyundai.k3 import K3LongMode
 from opendbc.car.structs import car
 from openpilot.common.params import Params
 from openpilot.common.realtime import Priority, config_realtime_process
@@ -18,6 +19,7 @@ def main():
 
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP)
+  has_k3_long_mode = longitudinal_planner.is_k3 and b"K3LongMode" in params.all_keys()
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance'])
   sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters'],
                            poll='modelV2')
@@ -25,6 +27,10 @@ def main():
   while True:
     sm.update()
     if sm.updated['modelV2']:
+      if has_k3_long_mode and sm.frame % 10 == 0:
+        raw_mode = params.get("K3LongMode", return_default=True)
+        if raw_mode in (0, 1):
+          longitudinal_planner.k3_long_mode = K3LongMode(raw_mode)
       longitudinal_planner.update(sm)
       longitudinal_planner.publish(sm, pm)
 

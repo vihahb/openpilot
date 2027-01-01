@@ -2,10 +2,12 @@
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+from opendbc.car.hyundai.k3 import K3LongMode, is_k3_vn
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.car.k3_scc_curve import compute_k3_alpha_curve_accel_offset
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
@@ -39,6 +41,9 @@ class LongitudinalPlanner:
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
+    self.is_k3 = is_k3_vn(CP)
+    self.k3_long_mode = K3LongMode.AI_E2E
+    self.k3_curve_offset = 0.0
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -73,6 +78,7 @@ class LongitudinalPlanner:
       self.a_cruise = self.output_a_target
       self.accel_boost.reset()
       self.curve_speed.reset()
+      self.k3_curve_offset = 0.0
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -105,6 +111,11 @@ class LongitudinalPlanner:
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
+    if self.is_k3 and self.CP.openpilotLongitudinalControl:
+      self.k3_curve_offset = compute_k3_alpha_curve_accel_offset(
+        sm['modelV2'], v_ego, sm['vehicleParameters'].roll, self.dt, self.k3_curve_offset
+      )
+      curve_offset = min(curve_offset, self.k3_curve_offset)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
@@ -113,9 +124,14 @@ class LongitudinalPlanner:
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
 
-    candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+    if self.is_k3 and self.CP.openpilotLongitudinalControl and self.k3_long_mode == K3LongMode.CLASSIC_ACC:
+      a_cruise_curved = min(self.a_cruise, self.a_cruise + self.k3_curve_offset)
+      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+                    (a_cruise_curved, LongitudinalPlanSource.cruise, cruise_should_stop)]
+    else:
+      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+                    (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
+                    (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)

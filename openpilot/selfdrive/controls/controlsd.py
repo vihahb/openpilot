@@ -13,10 +13,12 @@ from openpilot.common.realtime import config_realtime_process, drop_realtime, DT
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.hyundai.k3 import CurveMarginMode, MadsBrakeMode, is_k3_lfa, is_k3_vn, k3_mads_brake_mode
+from opendbc.car.hyundai.k3 import (K3_BASE_STEER_MAX, K3_STEER_MAX_LOOKUP, CurveMarginMode, MadsBrakeMode,
+                                    SccCurveMode, SteerMaxMode, is_k3_lfa, is_k3_vn, k3_mads_brake_mode)
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.car.k3_curve import K3CurveMargin
 from openpilot.selfdrive.car.k3_diag import K3CurveDiagTracker
+from openpilot.selfdrive.car.k3_scc_curve import K3SccCurveSpeed
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -47,8 +49,14 @@ class Controls:
     self.k3_mads_pause = self.k3_lfa and k3_mads_brake_mode(self.CP) == MadsBrakeMode.PAUSE
     self.k3_curve_margin = K3CurveMargin() if self.k3_vn else None
     self.k3_curve_diag = K3CurveDiagTracker() if self.k3_vn else None
+    self.k3_scc_curve = K3SccCurveSpeed(DT_CTRL) if (self.k3_vn and not self.CP.openpilotLongitudinalControl) else None
     self.k3_curve_mode = CurveMarginMode.NORMAL
-    self._has_curve_param = self.k3_vn and b"K3CurveMarginMode" in self.params.all_keys()
+    self.k3_steer_max_mode = SteerMaxMode.MEDIUM
+    self.k3_scc_curve_mode = SccCurveMode.COMFORT
+    all_param_keys = set(self.params.all_keys()) if self.k3_vn else set()
+    self._has_curve_param = b"K3CurveMarginMode" in all_param_keys
+    self._has_steer_max_param = b"K3SteerMaxMode" in all_param_keys
+    self._has_scc_curve_param = b"K3SccCurveMode" in all_param_keys
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
@@ -131,6 +139,8 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+    if self.k3_vn:
+      self.LaC.set_steer_max(K3_STEER_MAX_LOOKUP[self.k3_steer_max_mode] / K3_BASE_STEER_MAX)
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
@@ -151,13 +161,18 @@ class Controls:
     steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
                                                      self.steer_limited_by_safety, self.desired_curvature,
                                                      curvature_limited, lat_delay)
+    if self.k3_scc_curve is not None:
+      actuators.speed = self.k3_scc_curve.update(self.k3_scc_curve_mode, CC.enabled and CC.latActive, CS,
+                                                 model_v2, lp.roll, self.desired_curvature)
     if self.k3_curve_diag is not None:
       trim = self.k3_curve_margin.trim if self.k3_curve_margin is not None else 0.0
       edge_trim = self.k3_curve_margin.edge_trim if self.k3_curve_margin is not None else 0.0
       unwind_trim = self.k3_curve_margin.unwind_trim if self.k3_curve_margin is not None else 0.0
       self.k3_curve_diag.record(self.k3_curve_mode, CC.latActive, CS, model_v2,
                                 raw_desired_curvature, new_desired_curvature, self.curvature,
-                                trim, float(steer), self.steer_limited_by_safety, edge_trim, unwind_trim)
+                                trim, float(steer), self.steer_limited_by_safety, edge_trim, unwind_trim,
+                                steer_max_can=K3_STEER_MAX_LOOKUP[self.k3_steer_max_mode],
+                                scc_curve_kph=round(float(actuators.speed) * CV.MS_TO_KPH, 1))
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:
       actuators.curvature = float(lateral_output)
@@ -262,11 +277,20 @@ class Controls:
         raw = self.params.get("K3CurveMarginMode", return_default=True)
         if raw in (0, 1, 2):
           self.k3_curve_mode = CurveMarginMode(raw)
+      if self._has_steer_max_param:
+        raw_steer = self.params.get("K3SteerMaxMode", return_default=True)
+        if raw_steer in (0, 1, 2):
+          self.k3_steer_max_mode = SteerMaxMode(raw_steer)
+      if self._has_scc_curve_param:
+        raw_scc = self.params.get("K3SccCurveMode", return_default=True)
+        if raw_scc in (0, 1, 2):
+          self.k3_scc_curve_mode = SccCurveMode(raw_scc)
       time.sleep(0.2)
 
   def run(self):
     evt = threading.Event()
-    thread = threading.Thread(target=self._params_thread, args=(evt,), daemon=True) if self._has_curve_param else None
+    has_k3_params = self._has_curve_param or self._has_steer_max_param or self._has_scc_curve_param
+    thread = threading.Thread(target=self._params_thread, args=(evt,), daemon=True) if has_k3_params else None
     if thread is not None:
       thread.start()
     rk = Ratekeeper(100, print_delay_threshold=None)

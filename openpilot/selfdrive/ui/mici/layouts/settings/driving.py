@@ -51,6 +51,9 @@ class DrivingLayoutMici(NavScroller):
     # An older, prebuilt params library will not know these keys.
     self._k3_mads_brake: BigMultiParamToggle | None = None
     self._k3_curve_margin: BigMultiParamToggle | None = None
+    self._k3_steer_max: BigMultiParamToggle | None = None
+    self._k3_scc_curve: BigMultiParamToggle | None = None
+    self._k3_long_mode: BigMultiParamToggle | None = None
     self._k3_uploading = False
     self._k3_upload_result: tuple[bool, str, str] | None = None
     all_keys = ui_state.params.all_keys()
@@ -66,6 +69,19 @@ class DrivingLayoutMici(NavScroller):
         self._k3_curve_margin.set_value(curve_options[init_curve])
       self._k3_curve_margin.set_visible(lambda: ui_state.CP is not None and is_k3_vn(ui_state.CP))
       self._scroller.add_widgets([self._k3_curve_margin])
+
+    if b"K3SteerMaxMode" in all_keys:
+      steer_options = ["255 (stock)", "300 (med)", "360 (max)"]
+      self._k3_steer_max = BigMultiParamToggle("K3 steer torque", "K3SteerMaxMode",
+                                               steer_options,
+                                               description="Live tuning (no restart needed).\n" +
+                                                           "300 (med) adds +18% cornering torque; 360 (max) adds +41%.\n" +
+                                                           "Preserves straight-line feel and auto-steps down if EPS faults.")
+      init_steer = ui_state.params.get("K3SteerMaxMode", return_default=True)
+      if init_steer in (0, 1, 2):
+        self._k3_steer_max.set_value(steer_options[init_steer])
+      self._k3_steer_max.set_visible(lambda: ui_state.CP is not None and is_k3_vn(ui_state.CP))
+      self._scroller.add_widgets([self._k3_steer_max])
 
     if b"AlphaLongitudinalEnabled" in all_keys:
       def k3_alpha_visible():
@@ -83,6 +99,33 @@ class DrivingLayoutMici(NavScroller):
       alpha_long.set_enabled(lambda: not ui_state.engaged)
       self._scroller.add_widgets([alpha_long])
       self._refresh_toggles += (("AlphaLongitudinalEnabled", alpha_long),)
+
+    if b"K3LongMode" in all_keys:
+      long_options = ["AI E2E", "classic ACC"]
+      self._k3_long_mode = BigMultiParamToggle("alpha E2E mode", "K3LongMode",
+                                               long_options,
+                                               description="Live tuning when alpha longitudinal is ON.\n" +
+                                                           "AI E2E stops for red lights, intersections, and city traffic.\n" +
+                                                           "Classic ACC uses lead car + curve speed for smooth highways.")
+      init_long = ui_state.params.get("K3LongMode", return_default=True)
+      if init_long in (0, 1):
+        self._k3_long_mode.set_value(long_options[init_long])
+      self._k3_long_mode.set_visible(lambda: ui_state.CP is not None and is_k3_vn(ui_state.CP) and ui_state.has_longitudinal_control)
+      self._scroller.add_widgets([self._k3_long_mode])
+
+    if b"K3SccCurveMode" in all_keys:
+      scc_curve_options = ["off", "comfort", "sport"]
+      self._k3_scc_curve = BigMultiParamToggle("SCC curve speed", "K3SccCurveMode",
+                                               scc_curve_options,
+                                               description="Live tuning for stock Radar SCC (alpha longitudinal OFF).\n" +
+                                                           "Pulses virtual SET- before tight curves and RES+ on exit.\n" +
+                                                           "Comfort slows earlier; Sport slows only for sharper turns.")
+      init_scc_curve = ui_state.params.get("K3SccCurveMode", return_default=True)
+      if init_scc_curve in (0, 1, 2):
+        self._k3_scc_curve.set_value(scc_curve_options[init_scc_curve])
+      self._k3_scc_curve.set_visible(lambda: (ui_state.CP is not None and is_k3_vn(ui_state.CP)
+                                              and not ui_state.CP.dashcamOnly and not ui_state.has_longitudinal_control))
+      self._scroller.add_widgets([self._k3_scc_curve])
 
     if b"K3LfaEnabled" in all_keys:
       def k3_visible():
@@ -196,3 +239,21 @@ class DrivingLayoutMici(NavScroller):
         curve_idx = 1
       if 0 <= curve_idx < len(self._k3_curve_margin._options):
         self._k3_curve_margin.set_value(self._k3_curve_margin._options[curve_idx])
+    if self._k3_steer_max is not None:
+      steer_idx = ui_state.params.get("K3SteerMaxMode", return_default=True)
+      if steer_idx is None:
+        steer_idx = 1
+      if 0 <= steer_idx < len(self._k3_steer_max._options):
+        self._k3_steer_max.set_value(self._k3_steer_max._options[steer_idx])
+    if self._k3_scc_curve is not None:
+      scc_idx = ui_state.params.get("K3SccCurveMode", return_default=True)
+      if scc_idx is None:
+        scc_idx = 1
+      if 0 <= scc_idx < len(self._k3_scc_curve._options):
+        self._k3_scc_curve.set_value(self._k3_scc_curve._options[scc_idx])
+    if self._k3_long_mode is not None:
+      long_idx = ui_state.params.get("K3LongMode", return_default=True)
+      if long_idx is None:
+        long_idx = 0
+      if 0 <= long_idx < len(self._k3_long_mode._options):
+        self._k3_long_mode.set_value(self._k3_long_mode._options[long_idx])

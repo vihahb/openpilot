@@ -5,11 +5,12 @@ from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.hyundai.fingerprints import FW_VERSIONS
 from opendbc.car.hyundai.interface import CarInterface
-from opendbc.car.hyundai.k3 import (K3_RADAR_DEFAULT_SESSION_MSG, K3_RADAR_ENABLE_RX_TX_MSG, K3_RADAR_UDS_ADDR,
-                                    K3_VN_FW, CurveMarginMode, MadsBrakeMode, is_k3_lfa, is_k3_vn,
+from opendbc.car.hyundai.k3 import (K3_BASE_STEER_MAX, K3_RADAR_DEFAULT_SESSION_MSG, K3_RADAR_ENABLE_RX_TX_MSG,
+                                    K3_RADAR_UDS_ADDR, K3_STEER_MAX_LOOKUP, K3_VN_FW, CurveMarginMode, K3LongMode,
+                                    MadsBrakeMode, SccCurveMode, SteerMaxMode, is_k3_lfa, is_k3_vn,
                                     k3_mads_brake_mode, k3_mads_safety_param, make_k3_radar_wakeup_msgs,
                                     matches_k3_vn, supports_k3_lfa)
-from opendbc.car.hyundai.values import CAR, HyundaiSafetyFlags
+from opendbc.car.hyundai.values import Buttons, CAR, HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.car.card import AlphaRadarHandover, RADAR_HANDOVER_MAX_FRAMES
@@ -17,6 +18,7 @@ from openpilot.selfdrive.car.cruise import K3_CLUSTER_OFFSET_KPH, K3_CLUSTER_SLO
 from openpilot.selfdrive.car.k3_curve import K3CurveMargin
 from openpilot.selfdrive.car.k3_diag import K3CurveDiagTracker, K3DiagWriter, K3MadsDiagTracker, upload_k3_diag_bundle
 from openpilot.selfdrive.car.k3_lfa import K3Lfa, LfaAction, LfaSwitch
+from openpilot.selfdrive.car.k3_scc_curve import K3SccCurveSpeed, compute_k3_alpha_curve_accel_offset
 from openpilot.selfdrive.selfdrived.state import State, StateMachine
 from tools.car_porting.k3_fetch_log import load_bundle_from_text, resolve_urls, summarize_bundle
 
@@ -993,6 +995,132 @@ class TestK3AlphaCruiseClusterCalibration(unittest.TestCase):
     generic_helper.initialize_v_cruise(structs.CarState(vEgo=60.0 / 3.6, vEgoCluster=65.0 / 3.6).as_reader(), initial_speed=40)
     self.assertEqual(generic_helper.v_cruise_kph, 60)
     self.assertEqual(generic_helper.v_cruise_cluster_kph, 60)
+
+
+class TestK3SteerMaxSccCurveAndE2EMode(unittest.TestCase):
+  def _make_curve_model(self, v_ms: float, yaw_rate: float):
+    m = log.ModelDataV2.new_message()
+    ts = [float(i) * 0.5 for i in range(13)]
+    m.position.t = ts
+    m.velocity.x = [v_ms] * len(ts)
+    m.orientationRate.z = [yaw_rate] * len(ts)
+    return m
+
+  def test_k3_steer_max_invariance_extended_headroom_and_eps_fault_guard(self):
+    cp, _, _ = get_k3()
+    cp.safetyConfigs[0].safetyParam = k3_mads_safety_param(MadsBrakeMode.REMAIN_ACTIVE)
+    ci = CarInterface(cp)
+    ci.CS.lkas11 = defaultdict(int)
+    ci.CS.clu11 = defaultdict(int)
+    ci.CS.out = structs.CarState(vEgo=15.0, canValid=True)
+
+    # 1) Straight-road gain invariance: torque=0.20 produces exact 51 CAN units (255 * 0.20), zero gain jump!
+    cc = structs.CarControl(enabled=True, latActive=True)
+    cc.actuators.torque = 0.20
+    for f in range(30):
+      out, _ = ci.apply(cc.as_reader(), f * 10_000_000)
+    self.assertEqual(int(round(out.torqueOutputCan)), 51)
+    self.assertAlmostEqual(out.torque, 51 / K3_BASE_STEER_MAX, places=4)
+
+    # 2) Extended cornering headroom: 300 (MEDIUM) and 360 (STRONG) reach 300 and 360 CAN units smoothly
+    cc.actuators.torque = K3_STEER_MAX_LOOKUP[SteerMaxMode.MEDIUM] / K3_BASE_STEER_MAX
+    for f in range(30, 160):
+      out_med, _ = ci.apply(cc.as_reader(), f * 10_000_000)
+    self.assertEqual(int(round(out_med.torqueOutputCan)), 300)
+
+    cc.actuators.torque = K3_STEER_MAX_LOOKUP[SteerMaxMode.STRONG] / K3_BASE_STEER_MAX
+    for f in range(160, 220):
+      out_strong, _ = ci.apply(cc.as_reader(), f * 10_000_000)
+    self.assertEqual(int(round(out_strong.torqueOutputCan)), 360)
+
+    # 3) Automatic MDPS EPS fault guard: if steerFaultTemporary trips while |apply_torque| > 255, clamps back to 255
+    ci.CS.out.steerFaultTemporary = True
+    ci.apply(cc.as_reader(), 221 * 10_000_000)
+    ci.CS.out.steerFaultTemporary = False
+    for f in range(222, 260):
+      out_guarded, _ = ci.apply(cc.as_reader(), f * 10_000_000)
+    self.assertEqual(int(round(out_guarded.torqueOutputCan)), 255)
+
+  def test_scc_vision_curve_speed_and_virtual_clu11_pulses(self):
+    cp, _, _ = get_k3()
+    cp.safetyConfigs[0].safetyParam = k3_mads_safety_param(MadsBrakeMode.REMAIN_ACTIVE)
+    ci = CarInterface(cp)
+    ci.CS.lkas11 = defaultdict(int)
+    ci.CS.clu11 = defaultdict(int, {"CF_Clu_AliveCnt1": 5})
+    ci.CS.is_metric = True
+
+    ctrl = K3SccCurveSpeed(dt=0.01)
+    # Cruising at 80 km/h cluster set speed approaching R=70m curve (curv ~ 0.0143 -> safe speed ~ 46 km/h cluster)
+    v_ms = 75.0 / 3.6
+    sharp_model = self._make_curve_model(v_ms, yaw_rate=v_ms * 0.0143)
+    straight_model = self._make_curve_model(v_ms, yaw_rate=0.0)
+
+    cs = structs.CarState(
+      vEgo=v_ms,
+      vCruiseCluster=80.0,
+      cruiseState=structs.CarState.CruiseState(enabled=True, available=True, speed=80.0 / 3.6),
+    )
+
+    # Comfort mode slows earlier/deeper than Sport mode
+    ctrl_sport = K3SccCurveSpeed(dt=0.01)
+    for _ in range(150):
+      cmd_comfort_ms = ctrl.update(SccCurveMode.COMFORT, True, cs, sharp_model)
+      cmd_sport_ms = ctrl_sport.update(SccCurveMode.SPORT, True, cs, sharp_model)
+    self.assertGreaterEqual(cmd_comfort_ms * 3.6, 30.0)
+    self.assertLess(cmd_comfort_ms * 3.6, 55.0)
+    self.assertLess(cmd_comfort_ms, cmd_sport_ms)
+
+    # Feed command into CarController -> emits 6-frame SET_DECEL bursts separated by 8-frame release gaps on 0x4F1
+    ci.CS.out = cs
+    cc = structs.CarControl(enabled=True, latActive=True)
+    cc.actuators.speed = cmd_comfort_ms
+    clu_btns = []
+    for f in range(20):
+      _, msgs = ci.apply(cc.as_reader(), f * 10_000_000)
+      clu_frames = [dat for addr, dat, bus in msgs if addr == 0x4F1 and bus == 0]
+      clu_btns.append(clu_frames[0][0] & 0x7 if clu_frames else 0)
+    # First 6 frames press SET_DECEL (2), next 8 frames silent (0), then next 6 frames press SET_DECEL (2)
+    self.assertEqual(clu_btns[:6], [Buttons.SET_DECEL] * 6)
+    self.assertEqual(clu_btns[6:14], [0] * 8)
+    self.assertEqual(clu_btns[14:20], [Buttons.SET_DECEL] * 6)
+
+    # Simulate stock radar reaching 46 km/h, then exiting onto straight road -> smoothly pulses RES_ACCEL back to 80 km/h
+    cs.vCruiseCluster = 46.0
+    cs.cruiseState.speed = 46.0 / 3.6
+    for _ in range(300):
+      cmd_exit_ms = ctrl.update(SccCurveMode.COMFORT, True, cs, straight_model)
+    self.assertGreater(cmd_exit_ms * 3.6, 65.0)
+
+    ci.CS.out = cs
+    cc.actuators.speed = cmd_exit_ms
+    res_btns = []
+    for f in range(20, 40):
+      _, msgs = ci.apply(cc.as_reader(), f * 10_000_000)
+      clu_frames = [dat for addr, dat, bus in msgs if addr == 0x4F1 and bus == 0]
+      res_btns.append(clu_frames[0][0] & 0x7 if clu_frames else 0)
+    self.assertIn(Buttons.RES_ACCEL, res_btns)
+
+    # Driver physical wheel tap immediately overrides and adopts new user_target_kph
+    cs.vCruiseCluster = 65.0
+    cs.buttonEvents = [structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.decelCruise, pressed=False)]
+    self.assertEqual(ctrl.update(SccCurveMode.COMFORT, True, cs, sharp_model), 0.0)
+    self.assertEqual(ctrl.user_target_kph, 65.0)
+
+  def test_alpha_curve_decel_and_long_mode_enum(self):
+    self.assertEqual(K3LongMode.AI_E2E, 0)
+    self.assertEqual(K3LongMode.CLASSIC_ACC, 1)
+    v_ms = 65.0 / 3.6
+    sharp_model = self._make_curve_model(v_ms, yaw_rate=v_ms * 0.015)
+    straight_model = self._make_curve_model(v_ms, yaw_rate=0.0)
+    offset = 0.0
+    for _ in range(40):
+      offset = compute_k3_alpha_curve_accel_offset(sharp_model, v_ms, 0.0, 0.05, offset)
+    self.assertLess(offset, -0.8)
+    self.assertGreaterEqual(offset, -1.4)
+    for _ in range(60):
+      offset = compute_k3_alpha_curve_accel_offset(straight_model, v_ms, 0.0, 0.05, offset)
+    self.assertEqual(offset, 0.0)
+
 
 
 

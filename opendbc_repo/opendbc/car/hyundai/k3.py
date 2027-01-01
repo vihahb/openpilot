@@ -20,6 +20,31 @@ class CurveMarginMode(IntEnum):
   STRONG = 2
 
 
+class SteerMaxMode(IntEnum):
+  STOCK = 0
+  MEDIUM = 1
+  STRONG = 2
+
+
+class SccCurveMode(IntEnum):
+  OFF = 0
+  COMFORT = 1
+  SPORT = 2
+
+
+class K3LongMode(IntEnum):
+  AI_E2E = 0
+  CLASSIC_ACC = 1
+
+
+K3_BASE_STEER_MAX = 255
+K3_STEER_MAX_LOOKUP: dict[SteerMaxMode, int] = {
+  SteerMaxMode.STOCK: 255,
+  SteerMaxMode.MEDIUM: 300,
+  SteerMaxMode.STRONG: 360,
+}
+
+
 K3_MADS_SAFETY_PARAMS: dict[MadsBrakeMode, int] = {
   MadsBrakeMode.REMAIN_ACTIVE: int(HyundaiSafetyFlags.K3_LFA),
   MadsBrakeMode.PAUSE: int(HyundaiSafetyFlags.K3_LFA | HyundaiSafetyFlags.K3_MADS_PAUSE),

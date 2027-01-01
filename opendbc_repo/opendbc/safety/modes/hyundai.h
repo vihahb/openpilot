@@ -147,6 +147,7 @@ static bool hyundai_lfa_base_ready(void) {
 static void hyundai_lfa_activate(void) {
   safety.hyundai_lfa_active = true;
   safety.hyundai_lfa_paused = false;
+  safety.hyundai_scc_allowed = safety.hyundai_scc_allowed || safety.cruise_engaged_prev;
   safety.hyundai_mads_remain_active = !safety_setup.hyundai_k3_mads_pause && !safety_setup.hyundai_k3_mads_disengage;
   enter_controls();
 }
@@ -283,7 +284,6 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
 
 static bool hyundai_tx_hook(const CANPacket_t *msg) {
   const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS = HYUNDAI_LIMITS(384, 3, 7);
-  const TorqueSteeringLimits K3_STEERING_LIMITS = HYUNDAI_LIMITS(255, 3, 7);
   const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT = HYUNDAI_LIMITS(270, 2, 3);
   const TorqueSteeringLimits HYUNDAI_STEERING_LIMITS_ALT_2 = HYUNDAI_LIMITS(170, 2, 3);
 
@@ -329,8 +329,7 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     if (safety.hyundai_lfa_active && (!hyundai_lfa_base_ready() || (safety_get_ts_elapsed(safety_ts, safety.hyundai_lfa_last_ts) > 250000U))) {
       hyundai_lfa_reset();
     }
-    const TorqueSteeringLimits limits = safety_setup.hyundai_k3_lfa ? K3_STEERING_LIMITS :
-                                        safety_setup.hyundai_alt_limits_2 ? HYUNDAI_STEERING_LIMITS_ALT_2 :
+    const TorqueSteeringLimits limits = safety_setup.hyundai_alt_limits_2 ? HYUNDAI_STEERING_LIMITS_ALT_2 :
                                         safety_setup.hyundai_alt_limits ? HYUNDAI_STEERING_LIMITS_ALT : HYUNDAI_STEERING_LIMITS;
 
     if (steer_torque_cmd_checks(desired_torque, steer_req, limits)) {
@@ -347,13 +346,15 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // BUTTONS: used for resume spamming and cruise cancellation
+  // BUTTONS: used for resume spamming, K3 SCC curve speed control, and cruise cancellation
   if ((msg->addr == 0x4F1U) && !safety_setup.hyundai_longitudinal) {
     uint8_t button = msg->data[0] & 0x7U;
 
-    bool allowed_resume = (button == 1U) && safety.controls_allowed && (!safety_setup.hyundai_k3_lfa || safety.hyundai_scc_allowed);
+    const bool scc_ctrl = safety.controls_allowed && (!safety_setup.hyundai_k3_lfa || safety.hyundai_scc_allowed);
+    bool allowed_resume = (button == 1U) && scc_ctrl;
+    bool allowed_set = (button == 2U) && safety_setup.hyundai_k3_lfa && scc_ctrl;
     bool allowed_cancel = (button == 4U) && safety.cruise_engaged_prev;
-    if (!(allowed_resume || allowed_cancel)) {
+    if (!(allowed_resume || allowed_set || allowed_cancel)) {
       tx = false;
     }
   }
