@@ -154,6 +154,9 @@ class K3MadsDiagTracker:
       state=state_name,
       buttons=buttons,
       v_kph=round(float(CS.vEgo) * 3.6, 1),
+      v_clu_kph=round(float(CS.vEgoCluster) * 3.6, 1),
+      v_cruise=round(float(CS.vCruise), 1),
+      v_cruise_clu=round(float(CS.vCruiseCluster), 1),
       gear=str(CS.gearShifter),
       standstill=bool(CS.standstill),
       brake=bool(CS.brakePressed),
@@ -346,6 +349,8 @@ def build_k3_diag_bundle(params, diag_path: Path = DEFAULT_DIAG_PATH, CP=None) -
     "route_segment": route,
     "settings": {
       "openpilot_enabled": bool(_safe_param_int(params, "OpenpilotEnabledToggle", 0)),
+      "alpha_long_enabled": bool(_safe_param_int(params, "AlphaLongitudinalEnabled", 0)),
+      "is_metric": bool(_safe_param_int(params, "IsMetric", 1)),
       "k3_mads_enabled": bool(_safe_param_int(params, "K3LfaEnabled", 0)),
       "k3_mads_brake_mode": _safe_param_int(params, "K3MadsBrakeMode", 0),
       "k3_curve_margin_mode": _safe_param_int(params, "K3CurveMarginMode", 1),

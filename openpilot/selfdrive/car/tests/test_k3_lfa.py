@@ -13,6 +13,7 @@ from opendbc.car.hyundai.values import CAR, HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.car.card import AlphaRadarHandover, RADAR_HANDOVER_MAX_FRAMES
+from openpilot.selfdrive.car.cruise import K3_CLUSTER_OFFSET_KPH, K3_CLUSTER_SLOPE, VCruiseHelper
 from openpilot.selfdrive.car.k3_curve import K3CurveMargin
 from openpilot.selfdrive.car.k3_diag import K3CurveDiagTracker, K3DiagWriter, K3MadsDiagTracker, upload_k3_diag_bundle
 from openpilot.selfdrive.car.k3_lfa import K3Lfa, LfaAction, LfaSwitch
@@ -819,6 +820,144 @@ class TestK3AlphaRadarWakeup(unittest.TestCase):
         tx_count += 1
       self.assertEqual(cycle, i == RADAR_HANDOVER_MAX_FRAMES - 1)
     self.assertEqual(tx_count, 3)
+
+
+class TestK3AlphaCruiseClusterCalibration(unittest.TestCase):
+  def _make_alpha_k3_cp(self):
+    _, fp, fw = get_k3()
+    cp = CarInterface.get_params(CAR.KIA_FORTE, fp, fw, True, True, False)
+    cp.carFw = fw
+    cp.fingerprintSource = 'fw'
+    self.assertTrue(is_k3_vn(cp))
+    self.assertFalse(cp.pcmCruise)
+    self.assertTrue(cp.openpilotLongitudinalControl)
+    return cp
+
+  def test_set_60_holds_60_on_cluster_instead_of_65(self):
+    import math
+    cp = self._make_alpha_k3_cp()
+    helper = VCruiseHelper(cp)
+
+    # Simulate Kia K3 speedometer formula: CLU15 = floor(1.05 * v_true_kph + 2.5)
+    def k3_cluster_kph(v_true_kph: float) -> float:
+      return float(math.floor(K3_CLUSTER_SLOPE * v_true_kph + K3_CLUSTER_OFFSET_KPH))
+
+    # 1) Driving at 60 km/h on the dashboard (vEgo ≈ 55.2 km/h) and pressing SET - initializes Set Speed to 60 (not 55!)
+    v_true_init = 55.2
+    cs_engage = structs.CarState(
+      vEgo=v_true_init / 3.6,
+      vEgoCluster=k3_cluster_kph(v_true_init) / 3.6,
+      cruiseState=structs.CarState.CruiseState(available=True),
+      buttonEvents=[structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.decelCruise, pressed=True)],
+    )
+    helper.update_v_cruise(cs_engage.as_reader(), enabled=False, is_metric=True)
+    helper.initialize_v_cruise(cs_engage.as_reader(), initial_speed=40)
+
+    self.assertEqual(helper.v_cruise_cluster_kph, 60.0)
+    self.assertAlmostEqual(helper.v_cruise_kph, 55.19, places=2)
+    # When longitudinal_planner reaches vEgo == v_cruise_kph, Kia K3 dashboard displays exactly 60 km/h (not 65!)
+    self.assertEqual(k3_cluster_kph(helper.v_cruise_kph), 60.0)
+
+    # 2) Check across all common speeds (40..120 km/h): tapping RES+ steps cluster set speed cleanly and holds exact cluster integer
+    cs_release = structs.CarState(
+      vEgo=helper.v_cruise_kph / 3.6,
+      vEgoCluster=60.0 / 3.6,
+      cruiseState=structs.CarState.CruiseState(available=True),
+      buttonEvents=[structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.decelCruise, pressed=False)],
+    )
+    helper.update_v_cruise(cs_release.as_reader(), enabled=True, is_metric=True)
+
+    for target_clu in range(61, 101):
+      cs_down = structs.CarState(
+        vEgo=helper.v_cruise_kph / 3.6,
+        vEgoCluster=k3_cluster_kph(helper.v_cruise_kph) / 3.6,
+        cruiseState=structs.CarState.CruiseState(available=True),
+        buttonEvents=[structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.accelCruise, pressed=True)],
+      )
+      helper.update_v_cruise(cs_down.as_reader(), enabled=True, is_metric=True)
+      cs_up = structs.CarState(
+        vEgo=helper.v_cruise_kph / 3.6,
+        vEgoCluster=k3_cluster_kph(helper.v_cruise_kph) / 3.6,
+        cruiseState=structs.CarState.CruiseState(available=True),
+        buttonEvents=[structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.accelCruise, pressed=False)],
+      )
+      helper.update_v_cruise(cs_up.as_reader(), enabled=True, is_metric=True)
+      self.assertEqual(helper.v_cruise_cluster_kph, float(target_clu))
+      self.assertEqual(k3_cluster_kph(helper.v_cruise_kph), float(target_clu))
+
+  def test_live_trim_adapts_if_highway_cluster_offset_differs(self):
+    cp = self._make_alpha_k3_cp()
+    helper = VCruiseHelper(cp)
+    cs_init = structs.CarState(
+      vEgo=75.0 / 3.6,
+      vEgoCluster=80.0 / 3.6,
+      cruiseState=structs.CarState.CruiseState(available=True),
+      buttonEvents=[structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.decelCruise, pressed=True)],
+    )
+    helper.initialize_v_cruise(cs_init.as_reader(), initial_speed=40)
+    self.assertEqual(helper.v_cruise_cluster_kph, 80.0)
+
+    # Suppose on highway at vEgo=75.5 km/h the cluster displays 80 (smaller +4.5 offset than baseline +6.8):
+    # live trim smoothly adapts v_cruise_kph upward toward ~75.5 km/h without altering v_cruise_cluster_kph (80.0)
+    base_v_cruise = helper.v_cruise_kph
+    cs_steady = structs.CarState(
+      vEgo=75.5 / 3.6,
+      vEgoCluster=80.0 / 3.6,
+      aEgo=0.0,
+      cruiseState=structs.CarState.CruiseState(available=True),
+    )
+    for _ in range(800):
+      helper.update_v_cruise(cs_steady.as_reader(), enabled=True, is_metric=True)
+    self.assertEqual(helper.v_cruise_cluster_kph, 80.0)
+    self.assertGreater(helper.v_cruise_kph, base_v_cruise + 1.0)
+
+  def test_resume_long_press_gas_override_and_generic_stock_behavior(self):
+    cp = self._make_alpha_k3_cp()
+    helper = VCruiseHelper(cp)
+
+    # Engage at 62 km/h on cluster, long-press RES+ -> snaps up to 65 km/h on cluster
+    cs0 = structs.CarState(
+      vEgo=57.0 / 3.6,
+      vEgoCluster=62.0 / 3.6,
+      cruiseState=structs.CarState.CruiseState(available=True),
+      buttonEvents=[structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.decelCruise, pressed=True)],
+    )
+    helper.update_v_cruise(cs0.as_reader(), enabled=False, is_metric=True)
+    helper.initialize_v_cruise(cs0.as_reader(), initial_speed=40)
+    self.assertEqual(helper.v_cruise_cluster_kph, 62.0)
+
+    cs_hold_start = structs.CarState(
+      vEgo=57.0 / 3.6,
+      vEgoCluster=62.0 / 3.6,
+      cruiseState=structs.CarState.CruiseState(available=True),
+      buttonEvents=[structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.accelCruise, pressed=True)],
+    )
+    helper.update_v_cruise(cs_hold_start.as_reader(), enabled=True, is_metric=True)
+    cs_hold = structs.CarState(vEgo=57.0 / 3.6, vEgoCluster=62.0 / 3.6, cruiseState=structs.CarState.CruiseState(available=True))
+    for _ in range(50):
+      helper.update_v_cruise(cs_hold.as_reader(), enabled=True, is_metric=True)
+    self.assertEqual(helper.v_cruise_cluster_kph, 65.0)
+
+    # Cancel (enabled=False while available=True) and resume with RES+ restores 65.0 cluster set speed cleanly
+    cs_resume = structs.CarState(
+      vEgo=50.0 / 3.6,
+      vEgoCluster=55.0 / 3.6,
+      cruiseState=structs.CarState.CruiseState(available=True),
+      buttonEvents=[structs.CarState.ButtonEvent(type=structs.CarState.ButtonEvent.Type.accelCruise, pressed=True)],
+    )
+    helper.update_v_cruise(cs_resume.as_reader(), enabled=False, is_metric=True)
+    helper.initialize_v_cruise(cs_resume.as_reader(), initial_speed=40)
+    self.assertEqual(helper.v_cruise_cluster_kph, 65.0)
+    self.assertAlmostEqual(helper.v_cruise_kph, 59.95, delta=0.1)
+
+    # Generic non-K3 car preserves 100% stock 1:1 v_cruise_kph == v_cruise_cluster_kph behavior
+    generic_cp = structs.CarParams(pcmCruise=False)
+    generic_helper = VCruiseHelper(generic_cp)
+    generic_helper.initialize_v_cruise(structs.CarState(vEgo=60.0 / 3.6, vEgoCluster=65.0 / 3.6).as_reader(), initial_speed=40)
+    self.assertEqual(generic_helper.v_cruise_kph, 60)
+    self.assertEqual(generic_helper.v_cruise_cluster_kph, 60)
+
+
 
 
 
