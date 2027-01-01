@@ -17,10 +17,12 @@ from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallabl
 from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
-from opendbc.car.hyundai.k3 import K3_RADAR_SCC_ADDRS, is_k3_vn, k3_mads_safety_param, make_k3_radar_wakeup_msgs, supports_k3_lfa
+from opendbc.car.hyundai.k3 import (K3_RADAR_DEFAULT_SESSION_MSG, K3_RADAR_ENABLE_RX_TX_MSG, K3_RADAR_SCC_ADDRS,
+                                    K3_RADAR_UDS_ADDR, is_k3_vn, k3_mads_safety_param, supports_k3_lfa, wakeup_k3_radar)
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
+from openpilot.selfdrive.car.k3_diag import get_diag_writer
 
 REPLAY = "REPLAY" in os.environ
 
@@ -59,8 +61,9 @@ def can_comm_callbacks(logcan: messaging.SubSocket, sendcan: messaging.PubSocket
   return can_recv, can_send
 
 
-RADAR_HANDOVER_MAX_FRAMES = 25  # 250 ms max at 100 Hz; radar typically resumes 0x420/0x421 in ~20-40 ms
-RADAR_HANDOVER_TX_FRAMES = (0, 2, 4)
+RADAR_HANDOVER_MAX_FRAMES = 45  # 450 ms max at 100 Hz; radar typically resumes 0x420/0x421 in ~20-60 ms
+RADAR_ENABLE_TX_FRAMES = (0, 6, 14, 24)
+RADAR_DEFAULT_SESSION_FRAMES = (2, 8, 16, 26)
 
 
 class AlphaRadarHandover:
@@ -69,6 +72,7 @@ class AlphaRadarHandover:
     self.requested = False
     self.frames = 0
     self.radar_awake = False
+    self.default_session_sent = False
     self.cycle_sent = False
 
   def request_if_disabled(self, alpha_long_enabled: bool) -> bool:
@@ -76,12 +80,14 @@ class AlphaRadarHandover:
       self.requested = True
     return self.requested
 
-  def observe_can(self, can_list: list[list[CanData]]) -> None:
+  def observe_can(self, can_list) -> None:
     if not self.requested or self.radar_awake:
       return
-    for packet in can_list:
-      for msg in packet:
-        if msg.src == 0 and msg.address in K3_RADAR_SCC_ADDRS:
+    for item in can_list:
+      frames = item[1] if (isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], int)) else item
+      for msg in frames:
+        addr, _, src = msg
+        if src == 0 and addr in K3_RADAR_SCC_ADDRS:
           self.radar_awake = True
           return
 
@@ -89,11 +95,19 @@ class AlphaRadarHandover:
     if not self.requested or self.cycle_sent:
       return [], False
     if not initialized:
+      self.default_session_sent = True
       self.cycle_sent = True
-      return make_k3_radar_wakeup_msgs(0), True
-    msgs = make_k3_radar_wakeup_msgs(0) if (not self.radar_awake and self.frames in RADAR_HANDOVER_TX_FRAMES) else []
+      return [CanData(K3_RADAR_UDS_ADDR, K3_RADAR_DEFAULT_SESSION_MSG, 0)], True
+
+    msgs: list[CanData] = []
+    if not self.radar_awake and self.frames in RADAR_ENABLE_TX_FRAMES:
+      msgs.append(CanData(K3_RADAR_UDS_ADDR, K3_RADAR_ENABLE_RX_TX_MSG, 0))
+    elif self.frames in RADAR_DEFAULT_SESSION_FRAMES and (not self.radar_awake or not self.default_session_sent):
+      msgs.append(CanData(K3_RADAR_UDS_ADDR, K3_RADAR_DEFAULT_SESSION_MSG, 0))
+      self.default_session_sent = True
+
     self.frames += 1
-    if self.radar_awake or self.frames >= RADAR_HANDOVER_MAX_FRAMES:
+    if (self.radar_awake and self.default_session_sent) or self.frames >= RADAR_HANDOVER_MAX_FRAMES:
       self.cycle_sent = True
       return msgs, True
     return msgs, False
@@ -304,6 +318,8 @@ class Car:
         self.pm.send('sendcan', can_list_to_can_capnp(wakeup_msgs, msgtype='sendcan', valid=True))
       if should_cycle:
         cloudlog.warning(f"K3 radar wakeup handover complete (awake={self.radar_handover.radar_awake}, frames={self.radar_handover.frames})")
+        get_diag_writer().emit("k3_radar_handover", awake=self.radar_handover.radar_awake,
+                               frames=self.radar_handover.frames, default_session=self.radar_handover.default_session_sent)
         self.params.put_bool("OnroadCycleRequested", True)
     elif not self.CP.passive and initialized:
       self.controls_update(CS, self.sm['carControl'])
@@ -330,7 +346,8 @@ class Car:
     finally:
       if self.radar_handover.active_long and self.initialized_prev and not self.radar_handover.radar_awake:
         try:
-          self.pm.send('sendcan', can_list_to_can_capnp(make_k3_radar_wakeup_msgs(0), msgtype='sendcan', valid=True))
+          wakeup_k3_radar(lambda msgs: self.pm.send('sendcan', can_list_to_can_capnp(msgs, msgtype='sendcan', valid=True)),
+                          bus=0, delay_s=0.02)
         except Exception:
           pass
       e.set()

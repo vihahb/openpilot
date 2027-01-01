@@ -23,12 +23,15 @@ def set_alpha_longitudinal_enabled(enabled: bool) -> None:
 
   # Let card wake the stock radar on 0x7D0 and confirm 0x420/0x421 before cycling onroad.
   def _fallback_cycle():
-    if ui_state.params.get_bool("AlphaLongitudinalEnabled") or not ui_state.started:
-      return
-    cp_bytes = ui_state.params.get("CarParams")
-    if cp_bytes is not None and messaging.log_from_bytes(cp_bytes, car.CarParams).openpilotLongitudinalControl:
+    try:
+      if ui_state.params.get_bool("AlphaLongitudinalEnabled") or not ui_state.started:
+        return
+      cp_bytes = ui_state.params.get("CarParams")
+      if cp_bytes is not None and messaging.log_from_bytes(cp_bytes, car.CarParams).openpilotLongitudinalControl:
+        restart_needed_callback()
+    except Exception:
       restart_needed_callback()
 
-  timer = threading.Timer(0.8, _fallback_cycle)
+  timer = threading.Timer(1.2, _fallback_cycle)
   timer.daemon = True
   timer.start()

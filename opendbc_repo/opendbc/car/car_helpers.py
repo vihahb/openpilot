@@ -7,7 +7,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.structs import CarParams, CarParamsT
 from opendbc.car.fingerprints import eliminate_incompatible_cars, all_legacy_fingerprint_cars
 from opendbc.car.fw_versions import ObdCallback, get_fw_versions_ordered, get_present_ecus, match_fw_to_car
-from opendbc.car.hyundai.k3 import make_k3_radar_wakeup_msgs, matches_k3_vn_firmware
+from opendbc.car.hyundai.k3 import matches_k3_vn_firmware, wakeup_k3_radar
 from opendbc.car.mock.values import CAR as MOCK
 from opendbc.car.values import BRANDS
 from opendbc.car.vin import get_vin, is_valid_vin, VIN_UNKNOWN
@@ -122,15 +122,23 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
   # disable OBD multiplexing for CAN fingerprinting and potential ECU knockouts
   set_obd_multiplexing(False)
 
-  if matches_k3_vn_firmware(car_fw):
-    can_send(make_k3_radar_wakeup_msgs(0))
-
   fw_query_time = time.monotonic() - start_time
 
   # CAN fingerprint
   # drain CAN socket so we get the latest messages
   can_recv()
   car_fingerprint, finger = can_fingerprint(can_recv)
+
+  if matches_k3_vn_firmware(car_fw) and 0x421 not in finger.get(0, {}):
+    if cached:
+      time.sleep(0.05)  # allow sendcan subscriber to connect when cached FW skipped OBD toggle
+    wakeup_k3_radar(can_send, bus=0, delay_s=0.02, include_ext_session=True)
+    deadline = time.monotonic() + 0.15
+    while time.monotonic() < deadline and 0x421 not in finger.get(0, {}):
+      for pkt in can_recv(wait_for_one=True):
+        for c in pkt:
+          if c.src < 128:
+            finger.setdefault(c.src, {})[c.address] = len(c.dat)
 
   exact_match = True
   source = CarParams.FingerprintSource.can

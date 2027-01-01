@@ -1,3 +1,4 @@
+import time
 from enum import IntEnum
 
 from opendbc.car.can_definitions import CanData
@@ -34,12 +35,15 @@ K3_VN_FW = {
 }
 
 
-def matches_k3_vn(fingerprint, car_fw) -> bool:
+def matches_k3_vn(fingerprint, car_fw, allow_muted_radar: bool = False) -> bool:
   # Check bus and DLC, including the LFA button, selector, cruise and camera messages.
-  required = {0: {0x391: 8, 0x367: 8, 0x421: 8, 0x4f1: 4}, 2: {0x340: 8, 0x485: 4}}
+  required_bus0 = {0x391: 8, 0x367: 8, 0x4f1: 4} if allow_muted_radar else {0x391: 8, 0x367: 8, 0x421: 8, 0x4f1: 4}
+  required = {0: required_bus0, 2: {0x340: 8, 0x485: 4}}
   for bus, frames in required.items():
     if not isinstance(fingerprint[bus], dict) or not frames.items() <= fingerprint[bus].items():
       return False
+  if allow_muted_radar and 0x421 in fingerprint[0] and fingerprint[0][0x421] != 8:
+    return False
   return matches_k3_vn_firmware(car_fw)
 
 
@@ -78,6 +82,7 @@ def is_k3_lfa(CP: CarParams) -> bool:
 
 K3_RADAR_UDS_ADDR = 0x7D0
 K3_RADAR_SCC_ADDRS = (0x420, 0x421)
+K3_RADAR_EXT_DIAG_MSG = b"\x02\x10\x03\x00\x00\x00\x00\x00"
 K3_RADAR_ENABLE_RX_TX_MSG = b"\x03\x28\x80\x01\x00\x00\x00\x00"
 K3_RADAR_DEFAULT_SESSION_MSG = b"\x02\x10\x01\x00\x00\x00\x00\x00"
 
@@ -87,3 +92,13 @@ def make_k3_radar_wakeup_msgs(bus: int = 0) -> list[CanData]:
     CanData(K3_RADAR_UDS_ADDR, K3_RADAR_ENABLE_RX_TX_MSG, bus),
     CanData(K3_RADAR_UDS_ADDR, K3_RADAR_DEFAULT_SESSION_MSG, bus),
   ]
+
+
+def wakeup_k3_radar(can_send, bus: int = 0, delay_s: float = 0.02, include_ext_session: bool = False) -> None:
+  steps = [K3_RADAR_ENABLE_RX_TX_MSG, K3_RADAR_DEFAULT_SESSION_MSG]
+  if include_ext_session:
+    steps.insert(0, K3_RADAR_EXT_DIAG_MSG)
+  for idx, payload in enumerate(steps):
+    if idx > 0 and delay_s > 0:
+      time.sleep(delay_s)
+    can_send([CanData(K3_RADAR_UDS_ADDR, payload, bus)])

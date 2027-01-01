@@ -1,6 +1,6 @@
 from opendbc.car import Bus, get_safety_config, structs, uds
 from opendbc.car.hyundai.hyundaicanfd import CanBus
-from opendbc.car.hyundai.k3 import is_k3_vn, make_k3_radar_wakeup_msgs, matches_k3_vn
+from opendbc.car.hyundai.k3 import is_k3_vn, matches_k3_vn, wakeup_k3_radar
 from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, HyundaiSafetyFlags
 from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR
 from opendbc.car.interfaces import CarInterfaceBase
@@ -148,7 +148,7 @@ class CarInterface(CarInterfaceBase):
     if candidate == CAR.KIA_OPTIMA_G4_FL:
       ret.steerActuatorDelay = 0.2
 
-    if candidate == CAR.KIA_FORTE and matches_k3_vn(fingerprint, car_fw):
+    if candidate == CAR.KIA_FORTE and matches_k3_vn(fingerprint, car_fw, allow_muted_radar=True):
       ret.wheelbase = 2.70
       ret.centerToFront = ret.wheelbase * 0.4
       ret.flags |= HyundaiFlags.K3_LFA_AVAILABLE.value
@@ -172,7 +172,7 @@ class CarInterface(CarInterfaceBase):
         addr, bus = 0x730, CanBus(CP).ECAN
       disable_ecu(can_recv, can_send, bus=bus, addr=addr, com_cont_req=communication_control)
     elif not CP.openpilotLongitudinalControl and is_k3_vn(CP):
-      can_send(make_k3_radar_wakeup_msgs(0))
+      wakeup_k3_radar(can_send, bus=0, delay_s=0.02, include_ext_session=True)
 
     # for blinkers
     if CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
